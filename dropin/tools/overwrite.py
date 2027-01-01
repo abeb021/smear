@@ -2,8 +2,10 @@
 
 Run python3 dropin/tools/overwrite.py ./smear on Linux or macOS.
 """
+import errno
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,26 @@ def main(program):
             subprocess.run(["/usr/bin/xattr", "-w", "example.label", "keep", target], check=True)
             run("-y", False)
             assert subprocess.check_output(["/usr/bin/xattr", "-p", "example.label", target]).strip() == b"keep"
+        if sys.platform == "linux":
+            target.unlink()
+            other.rename(target)
+            # user::rw- user:12345:r-- group::r-- mask::r-- other::r--, which shows as 0644.
+            entries = ((1, 6, 0xFFFFFFFF), (2, 4, 12345), (4, 4, 0xFFFFFFFF), (16, 4, 0xFFFFFFFF), (32, 4, 0xFFFFFFFF))
+            access = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+            old = os.umask(0o022)
+            for name, value in (("user.label", b"keep"), ("system.posix_acl_access", access)):
+                target.chmod(0o644)
+                run("-y", True)
+                try:
+                    os.setxattr(target, name, value)
+                except OSError as e:
+                    if e.errno != errno.EOPNOTSUPP:
+                        raise
+                    continue
+                run("-y", False)
+                assert os.getxattr(target, name) == value
+                os.removexattr(target, name)
+            os.umask(old)
     print("Native overwrite and existing-file checks passed")
 
 

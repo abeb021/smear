@@ -53,9 +53,18 @@ pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told ne
     if part.long is .None && !net.is_address(c.inputs[0].name) { if (std.sys.Fs.stat(c.inputs[0].name) catch { _ => fail hand("the input cannot be read") }).len > 500_000_000 { fail hand("the GIF would be very long") } }
     let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: "gif" }))?
     if c.leftover() is .Some(z) { fail hand("$z is not used for GIF here") }
-    let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
+    let film = Film.open(c.inputs[0].name, move movie, track, step, others, if kind == .Movie { .Encode } else { .Refuse })?
     if f.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
-    let (x, y) = f.size_for(film.sheet.w, film.sheet.h)?
+    let shown = film.rotation.display(film.sheet)
+    let (x, y) = f.size_for(shown.w, shown.h)?
+    let pixel = new_pixel(shown.pixel, shown.w, shown.h, x, y)
+    // GIF89a logical screen descriptor: aspect = (byte + 15) / 64.
+    let aspect: u8 = 0
+    if film.rotation != .Upright && pixel[1] != 0 {
+        let units = std.f64.floor(64.0 * pixel[0].to_f64() / pixel[1].to_f64())
+        if units < 16.0 || units > 270.0 { fail hand("the GIF pixel shape is out of range") }
+        aspect = (units - 15.0).to_u8()
+    }
     // The picture rate: that of the filter, or that of the film.
     let (num, den) = if f.rate is .Some(r) { r } else {
         let (d, s) = film.step ?? (1, 25)
@@ -83,7 +92,7 @@ pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told ne
                 from.language = ""
                 from.main = false
             }
-            let output = picture_page(from, page.tags, film.sheet, x, y, Rate { n: num, per: den }, "gif", if palette { "pal8" } else { "bgr8" }, c.outputs[0].name)?
+            let output = picture_page(from, page.tags, shown, x, y, Rate { n: num, per: den }, "gif", if palette { "pal8" } else { "bgr8" }, c.outputs[0].name)?
             pulse.opening = Speech { inputs: [move page], output: move output, map: move map, last: if whole is .Some(_) { "  ${if palette { "paletteuse" } else { split_at(chain[last_filter(chain)..].clone(), "=").0 }}:default -> Stream #0:0 (gif)\n" } else { "" } }.text(pulse.m)
         }
         let n = film.make(input, wanted, Finish { paper: .Raw, w: x, h: y, filter: f.filter }, b.folder, "", .None, mut pulse)?
@@ -94,7 +103,7 @@ pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told ne
         } }
         let source: gif.Source = .File { map: move map }
         let o = gif.Options {
-            w: x, h: y, rate: num, per: den, loops: if loops == "-1" { .None } else { .Some(repeats) }, style: gif.style_of(dither), scope: .Clip,
+            w: x, h: y, aspect, rate: num, per: den, loops: if loops == "-1" { .None } else { .Some(repeats) }, style: gif.style_of(dither), scope: .Clip,
             threads: std.tasks.Tasks.width(), memory: 536_870_912,
         }
         let made: Result<gif.Report, gif.Bad> = try gif.make(o, source, out)
@@ -114,7 +123,7 @@ pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told ne
 
 /// H.264 to H.264 by the package convert, for the one setting of x264 that means the same there: a constant quantiser with the preset ultrafast. The rules give it to ffmpeg unless
 /// the user asks for ours.
-pub fn film_job(mut c: Command, w: Wish, format: str, place: str) -> Told needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+pub fn film_job(mut c: Command, w: Wish, format: str, place: str) -> Told needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Hand } {
     if c.inputs.len() != 1 || format != "mp4" { fail hand("a film is made from one input into MP4 only") }
     if c.outputs[0].take_for("c", "v") != .Some("libx264") { fail hand("the pictures would be encoded") }
     let .Some(q) = c.outputs[0].take("qp", "") else { fail hand("libx264 without -qp") }

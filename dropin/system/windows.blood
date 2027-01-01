@@ -1,0 +1,181 @@
+/// What is different on Windows. It has no fork and no exec, so a part of the job is this program once more with a text that says what it is to do, and the program that comes next is a child.
+/// The calls are in native/windows.c. Names of files have two kinds of slashes there, and may begin with the letter of a drive.
+namespace dropin.system
+
+/// Whether this byte of a name ends the name of a folder.
+pub fn is_slash(x: u8) -> bool { x == '/' || (x == '\\' && std.os.target() is .Windows) }
+
+/// How many bytes in front of a name are only the drive: 2 for `C:/film.mp4` on Windows, else 0. `C:film.mp4` depends on the folder that is open on that drive, and is no plain name.
+pub fn drive_of(name: [u8]) -> u64 { if std.os.target() is .Windows { drive_in(name) } else { 0 } }
+
+priv fn drive_in(d: [u8]) -> u64 {
+    if d.len() < 3 || d[1] != ':' || (d[2] != '/' && d[2] != '\\') { return 0 }
+    let x = d[0] | 32
+    if x >= 'a' && x <= 'z' { 2 } else { 0 }
+}
+
+/// Whether Windows takes the last part of a name for something else than a new file of that name: a device such as `NUL` or `con.txt`, a second stream behind a colon, or a name whose last dots
+/// and spaces it leaves out.
+pub fn is_odd_leaf(leaf: [u8]) -> bool { if std.os.target() is .Windows { odd_in(leaf) } else { false } }
+
+priv fn odd_in(d: [u8]) -> bool {
+    if d.len() == 0 || d[d.len() - 1] == '.' || d[d.len() - 1] == ' ' { return true }
+    for x in d { if x < 32 || x == ':' || x == '*' || x == '?' || x == '"' || x == '<' || x == '>' || x == '|' { return true } }
+    let n = std.bytes.find_byte(d, 0, d.len(), '.')
+    while n > 0 && d[n - 1] == ' ' { n -= 1 }
+    let stem = small(d[..n])
+    for name in ["con", "prn", "aux", "nul", "conin$$", "conout$$"] { if stem == name { return true } }
+    stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && d[3] >= '0' && d[3] <= '9'
+}
+
+priv fn small(d: [u8]) -> str {
+    let out = ""
+    for x in d { out.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else if x < 128 { x } else { '?' }) }
+    out
+}
+
+/// Whether this is the name of the device that keeps nothing.
+pub fn is_nowhere(name: str) -> bool { name == "/dev/null" || (std.os.target() is .Windows && small(std.bytes.of_str(name).view_of()) == "nul") }
+
+/// What stands between two folders in PATH.
+pub const BETWEEN: str = if std.os.target() is .Windows { ";" } else { ":" }
+
+/// The name of a program in a folder of PATH. An empty entry stands for the folder one is in.
+pub fn program_in(folder: str, name: str) -> str {
+    if std.os.target() is .Windows {
+        let f = folder.trim().replace("\"", "")
+        if f == "" { "./$name.exe" } else { "$f/$name.exe" }
+    } else if folder == "" { "./$name" } else { "$folder/$name" }
+}
+
+/// Whether the program was called by this name, with or without `.exe`.
+pub fn is_called(argv0: [u8], name: str) -> bool {
+    let at = argv0.len()
+    while at > 0 && !is_slash(argv0[at - 1]) { at -= 1 }
+    if std.os.target() is .Windows {
+        let given = small(argv0[at..])
+        given == name || given == "$name.exe"
+    } else { std.bytes.eq(argv0[at..], name) }
+}
+
+test "drives, devices and streams of Windows" {
+    assert drive_in(b"C:/a.mp4") == 2
+    assert drive_in(b"c:\\a.mp4") == 2
+    assert drive_in(b"c:a.mp4") == 0
+    assert drive_in(b"1:/a.mp4") == 0
+    assert drive_in(b"https://a") == 0
+    for x in ["nul", "NUL.mp4", "com1", "Lpt9.txt", "aux .x", "a.", "a ", "a:b", ""] { assert odd_in(x) }
+    for x in ["null.mp4", "com.mp4", "com10", "a.b.mp4", "console"] { assert !odd_in(x) }
+}
+
+/// What a process that is only a part of the job was told, or nothing for a program that somebody called. It is told only once.
+pub fn part() -> Option<Vec<str>> needs { Kernel } {
+    if std.os.target() is .Windows {
+        let d: Vec<u8> = Vec.zeroed_u8(131_072)
+        let n = Kernel.win_part(mut d)
+        if n <= 0 { return .None }
+        let words: Vec<str> = []
+        for x in std.text.from_utf8_lossy(d[..n.to_u64()]).split("\n") { words.push(x.clone()) }
+        .Some(words)
+    } else { .None }
+}
+
+/// The other end of the pipe that a [[Note]] is, for the process to which its number was told.
+pub fn Note.of(number: str) -> Note { Note { from: -1, to: (std.num.parse_u64(number) ?? 0x7FFF_FFFF).to_i32() } }
+
+/// Waits in the process of a [[Broom]] until it is sent away, which gives false, or until the process that started it is gone, which gives true.
+pub fn wait_for_end(number: str) -> bool needs { Kernel } {
+    if std.os.target() is .Windows {
+        let d = [0u8; 1]
+        Kernel.win_read((std.num.parse_u64(number) ?? 0x7FFF_FFFF).to_i32(), mut d) == 0
+    } else { false }
+}
+
+/// The texts for the first word of what is told to the process.
+pub const JOB: str = "job"
+pub const BROOM: str = "broom"
+
+priv fn win_split(text: str, note: Note) -> End needs { Kernel } {
+    let how = [1i32, 0]
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            try { Kernel.win_split(std.ffi.CStr.from_str("$JOB\n${note.to}\n$text")?, note.to, mut how) } catch { std.Malformed { .. } => () }
+        }
+    }
+    match how[0] {
+        0 => .Status { code: how[1] },
+        2 => .Stopped { number: how[1] },
+        _ => .Broken,
+    }
+}
+
+priv fn win_broom(text: str) -> Broom needs { Kernel } {
+    if std.os.target() is .Windows {
+        let ends = [0i32; 2]
+        if Kernel.win_pipe(mut ends) != 0 { return Broom {} }
+        let ok = provide { std.mem.Arena } {
+            try { Kernel.win_broom(std.ffi.CStr.from_str("$BROOM\n${ends[0]}\n$text")?, ends[0]) == 0 } catch { std.Malformed { .. } => false }
+        }
+        Kernel.win_close(ends[0])
+        if ok { return Broom { to: ends[1] } }
+        Kernel.win_close(ends[1])
+    }
+    Broom {}
+}
+
+priv fn win_is_ordinary(path: str) -> bool needs { Kernel } {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } { try { Kernel.win_is_ordinary(std.ffi.CStr.from_str(path)?) != 0 } catch { std.Malformed { .. } => false } }
+    } else { false }
+}
+
+priv fn win_feed_stdin(folder: str) needs { Kernel } {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            try { Kernel.win_feed(std.ffi.CStr.from_str("$folder/in")?, std.ffi.CStr.from_str(folder)?) } catch { std.Malformed { .. } => () }
+        }
+    }
+}
+
+priv fn win_replace_by(path: [u8], args: Vec<std.bytes.Bytes>) -> std.os.Errno needs { Kernel } {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            try {
+                let texts: Vec<std.ffi.CStr> = []
+                for a in args { texts.push(std.ffi.CStr.from_bytes(a.view_of())?) }
+                let list: Vec<u64> = [t.as_ptr() for t in texts]
+                list.push(0)
+                std.os.Errno { code: Kernel.win_become(std.ffi.CStr.from_bytes(path)?, list) }
+            } catch { std.Malformed { .. } => std.os.Errno { code: std.os.EINVAL } }
+        }
+    } else { std.os.Errno { code: std.os.ENOSYS } }
+}
+
+priv fn win_run_quietly(path: str, word: str) -> i32 needs { Kernel } {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            try {
+                let texts = [std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_str(word)?]
+                let list: Vec<u64> = [t.as_ptr() for t in texts]
+                list.push(0)
+                Kernel.win_run_quietly(texts[0], list)
+            } catch { std.Malformed { .. } => 127 }
+        }
+    } else { 127 }
+}
+
+priv fn win_run_past(path: str, args: Vec<std.bytes.Bytes>, skip: u64) -> (u8, u64) needs { Kernel } {
+    if std.os.target() is .Windows {
+        provide { std.mem.Arena } {
+            try {
+                let texts: Vec<std.ffi.CStr> = []
+                for a in args { texts.push(std.ffi.CStr.from_bytes(a.view_of())?) }
+                let list: Vec<u64> = [t.as_ptr() for t in texts]
+                list.push(0)
+                let left = [skip]
+                let status = Kernel.win_run_past(std.ffi.CStr.from_str(path)?, list, skip, mut left)
+                (status.to_u8(), left[0])
+            } catch { std.Malformed { .. } => (126, 0) }
+        }
+    } else { (126, 0) }
+}

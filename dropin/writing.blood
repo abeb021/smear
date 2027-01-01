@@ -2,7 +2,7 @@
 /// captions runs after pictures have returned to presentation order.
 namespace dropin
 
-pub struct Writing { line: titles.Caption, font: str = "" }
+pub struct Writing { line: titles.Caption, font: str = "", space: titles.Space = titles.BT601 }
 
 /// FFmpeg has many expressions and substitutions. Only literal text with
 /// constant coordinates can be rendered without interpreting that language.
@@ -41,13 +41,13 @@ priv fn regular_file(path: str) -> bool needs { std.sys.Fs } {
 priv fn Writing.face(w: Writing) -> str needs { std.sys.Fs } fails { Hand } {
     if w.font != "" { return w.font.clone() }
     if w.line is .Line(_, _, _, _, _) {
-        for path in ["/System/Library/Fonts/Supplemental/Verdana.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"] {
+        for path in ["/System/Library/Fonts/Supplemental/Verdana.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "C:/Windows/Fonts/verdana.ttf"] {
             if regular_file(path) { return path.clone() }
         }
     }
     for path in ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
                  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:/Windows/Fonts/arial.ttf"] {
         if regular_file(path) { return path.clone() }
     }
     fail hand("no usable TrueType font was found")
@@ -57,7 +57,7 @@ fn captions_for(p: Plan, t: Tray) -> Vec<titles.Burner> needs { std.sys.Fs, std.
     let .Some(w) = t.chain.caption else { return [] }
     if w.line is .File(path) { if !regular_file(path) { fail hand("the subtitles are not in a regular file") } }
     let font = w.face()?
-    let burner = w.line.open(font, p.w, p.h, p.rate.n, p.rate.per, p.full) catch { titles.Bad { why } => fail hand(why) }
+    let burner = w.line.open(font, p.w, p.h, p.rate.n, p.rate.per, p.full, .Some(w.space)) catch { titles.Bad { why } => fail hand(why) }
     [move burner]
 }
 

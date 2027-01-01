@@ -45,7 +45,7 @@ priv fn is_own(path: str, own: Option<std.sys.Stat>) -> bool needs { std.sys.Fs 
 /// Whether a file can be run by this user as far as its bits tell; `execv` has the last word.
 priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
     let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    s.kind == .File && s.mode.to_u32() & 0o111 != 0
+    s.kind == .File && (std.os.target() is .Windows || s.mode.to_u32() & 0o111 != 0)
 }
 
 /// The ffmpeg to use: the one that is named, else the first in the path that is not this program.
@@ -53,9 +53,9 @@ pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let own: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?) } catch { std.sys.IoError { .. } => .None }
     if s.named != "" { return if can_run(s.named) && !is_own(s.named, own) { .Some(s.named.clone()) } else { .None } }
     let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
-    for folder in path.split(":") {
+    for folder in path.split(dropin.system.BETWEEN) {
         // An empty entry stands for the folder one is in.
-        let name = if folder == "" { "./ffmpeg" } else { "$folder/ffmpeg" }
+        let name = dropin.system.program_in(folder, "ffmpeg")
         if can_run(name) && !is_own(name, own) { return .Some(move name) }
     }
     .None
@@ -64,7 +64,7 @@ pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// FFmpeg 6 and 7 use a different AAC priming convention. In 9.1 the
 /// Matroska reader rounds default durations to the nearest timecode tick.
 @derive(Copy, Eq)
-enum MuxTime { Legacy, Truncate, Nearest }
+enum MuxTime { Legacy, EightZero, Truncate, Nearest }
 
 /// Keep the standalone clock when the installed program cannot be identified.
 fn installed_timing() -> MuxTime needs { std.sys.Env, std.sys.Fs } {
@@ -87,6 +87,9 @@ priv fn timing_at(d: [u8]) -> Option<MuxTime> {
     if std.bytes.starts_with(d, b"libavformat.so.60") || std.bytes.starts_with(d, b"libavformat.60.dylib") ||
        std.bytes.starts_with(d, b"libavformat.so.61") || std.bytes.starts_with(d, b"libavformat.61.dylib") ||
        std.bytes.starts_with(d, b"FFmpeg version 6.") || std.bytes.starts_with(d, b"FFmpeg version 7.") { return .Some(.Legacy) }
+    if std.bytes.starts_with(d, b"FFmpeg version 8.0") || std.bytes.starts_with(d, b"%s version %s\x008.0") {
+        return .Some(.EightZero)
+    }
     if std.bytes.starts_with(d, b"FFmpeg version 9.1\x00") || std.bytes.starts_with(d, b"%s version %s\x009.1\x00") {
         return .Some(.Nearest)
     }

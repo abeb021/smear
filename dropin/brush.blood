@@ -90,7 +90,7 @@ priv fn Reader.skip(mut r: Reader) { while r.peek() == ' ' { r.at += 1 } }
 priv fn Reader.wrong(r: Reader) -> Hand { hand("the number '${r.text}' in a filter") }
 
 /// A number in a filter as ffmpeg-utils(1) describes them, as far as they are used for sizes: + - * / and brackets, names, and some functions.
-priv fn value_of(text: str, names: Vec<(str, f64)>) -> f64 fails { Hand } {
+fn value_of(text: str, names: Vec<(str, f64)>) -> f64 fails { Hand } {
     if text.len() > 200 { fail hand("a number in a filter is very long") }
     let r = Reader { text: text.clone(), names: Names { list: names.clone() } }
     let x = r.sum()?
@@ -234,6 +234,7 @@ pub struct Chain {
     pub w: u64
     pub h: u64
     pub pixel: [u64; 2]
+    pub full: bool = false
     pub stamps: Vec<Stamp> = []
     /// Captions are drawn in display order after the parallel filters.
     pub caption: Option<Writing> = .None
@@ -405,9 +406,8 @@ priv fn Chain.pad(mut c: Chain, n: Node) fails { Hand } {
     names.push(("oh", b.to_f64()))
     names.push(("out_h", b.to_f64()))
     let (x, y) = (frame_at(v[2], names, a.to_f64(), iw)?.to_i64() / 2 * 2, frame_at(v[3], names, b.to_f64(), ih)?.to_i64() / 2 * 2)
-    // As ffmpeg turns them into samples of the narrow range.
-    let fill: [u8; 3] = match (v[4].clone() ?? "black").lower() { "black" | "0x000000" | "#000000" => [16, 128, 128], "white" | "0xffffff" | "#ffffff" => [235, 128, 128], x => fail hand("a frame in the colour $x") }
-    if a != c.w || b != c.h { c.steps.push(Step { deed: .Frame, w: a, h: b, x, y, fill }) }
+    let light: u8 = match (v[4].clone() ?? "black").lower() { "black" | "0x000000" | "#000000" => if c.full { 0 } else { 16 }, "white" | "0xffffff" | "#ffffff" => if c.full { 255 } else { 235 }, x => fail hand("a frame in the colour $x") }
+    if a != c.w || b != c.h { c.steps.push(Step { deed: .Frame, w: a, h: b, x, y, fill: [light, 128, 128] }) }
     c.w = a
     c.h = b
 }
@@ -440,15 +440,33 @@ pub fn Chain.lay(mut c: Chain, n: Node, move s: Stamp) fails { Hand } {
 
 // --- Pictures of points ---
 
-/// Points of three or four bytes as planes with halved colours, in the narrow range of BT.601, as ffmpeg makes them: light to the last bit, colours within a step.
-pub fn planes_of(w: u64, h: u64, px: [u8], each: u64) -> Vec<u8> fails { Hand } {
-    if w % 2 != 0 || h % 2 != 0 || w < 4 || h < 4 || px.len() != w * h * each { fail hand("a picture of ${w}x$h points") }
+/// Untagged video takes the BT.601 coefficients, even at HD sizes.
+fn Sheet.paint_space(s: Sheet) -> titles.Space fails { Hand } {
+    let matrix = match s.space {
+        "unknown" | "bt470bg" | "smpte170m" => titles.BT601,
+        "bt709" => titles.BT709,
+        _ => fail hand("painting in ${s.space}"),
+    }
+    matrix.with_range(s.full)
+}
+
+priv fn samples_at(px: [u8], i: u64, space: titles.Space) -> [u32; 3] {
+    space.samples((px[i].to_u32() << 16) | (px[i + 1].to_u32() << 8) | px[i + 2].to_u32())
+}
+
+/// Convert pairs of RGB points before halving the height of the colour planes.
+pub fn planes_of(w: u64, h: u64, px: [u8], each: u64, space: titles.Space) -> Vec<u8> fails { Hand } {
+    if (each != 3 && each != 4) || w % 2 != 0 || h % 2 != 0 || w < 4 || h < 4 || px.len() != w * h * each { fail hand("a picture of ${w}x$h points") }
     let n = w * h
     let out: Vec<u8> = Vec.zeroed_u8(n * 3 / 2)
-    // Colours at half the width, one plane behind the other, before rows are joined.
     let wide: Vec<u8> = Vec.zeroed_u8(n)
-    fill_light(px, each, mut out[0..n])
-    fill_colours(w, px, each, mut wide)
+    for i in 0..n / 2 {
+        let a = samples_at(px, 2 * i * each, space)
+        let b = samples_at(px, (2 * i + 1) * each, space)
+        out[2 * i] = a[0].to_u8()
+        out[2 * i + 1] = b[0].to_u8()
+        for k in 1..3u64 { wide[(k - 1) * (n / 2) + i] = ((a[k] + b[k] + 1) / 2).to_u8() }
+    }
     try {
         let s = scale.Scaler.new(.Gray, (w / 2, h), (w / 2, h / 2), .Bicubic, .Centre)?
         let desk = s.desk()
@@ -457,29 +475,9 @@ pub fn planes_of(w: u64, h: u64, px: [u8], each: u64) -> Vec<u8> fails { Hand } 
     out
 }
 
-@overflow(wrap)
-priv fn fill_light(px: [u8], each: u64, mut out: [u8]) requires px.len() >= out.len() * each && each >= 3 {
-    for i in 0..out.len() {
-        let s = 8414 * px[each * i].to_u32() + 16519 * px[each * i + 1].to_u32() + 3208 * px[each * i + 2].to_u32() + (16 << 15) + 256
-        out[i] = (((s >> 9) + 32) >> 6).to_u8()
-    }
-}
-
-@overflow(wrap)
-priv fn fill_colours(w: u64, px: [u8], each: u64, mut out: [u8]) {
-    let half = out.len() / 2
-    for i in 0..half {
-        let at = 2 * i * each
-        let (r, g, b) = (px[at].to_i32() + px[at + each].to_i32(), px[at + 1].to_i32() + px[at + each + 1].to_i32(), px[at + 2].to_i32() + px[at + each + 2].to_i32())
-        out[i] = (((14392 * b - 4865 * r - 9527 * g) + (257 << 15)) >> 16).to_u8()
-        out[half + i] = (((14392 * r - 12061 * g - 2331 * b) + (257 << 15)) >> 16).to_u8()
-    }
-    let _ = w
-}
-
 /// A picture with or without transparency as a stamp.
-pub fn Stamp.of(w: u64, h: u64, px: [u8], each: u64) -> Stamp fails { Hand } {
-    let p = planes_of(w, h, px, each)?
+pub fn Stamp.of(w: u64, h: u64, px: [u8], each: u64, space: titles.Space) -> Stamp fails { Hand } {
+    let p = planes_of(w, h, px, each, space)?
     let n = w * h
     let cover: Vec<u8> = Vec.filled(n, 255u8)
     // The upper half comes out one higher, but for the largest.

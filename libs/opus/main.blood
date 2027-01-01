@@ -148,11 +148,15 @@ priv fn write_opus(q: Asked, wav: Plain, knobs: Knobs, input: std.os.Fd, output:
 /// What the input was found to be.
 priv enum Found { Packets { s: Source }, Sound { s: Plain } }
 
-priv fn work(q: Asked, encode: bool, knobs: Knobs) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+priv fn work(q: Asked, encode: bool, knobs: Knobs, track: Option<u64>, first: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
     if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
     let input = std.sys.Fs.open(q.input, .Read)?
     // An input of the wrong kind must not cost an output that is there already.
-    let found: Result<Found, Bad> = try { if encode { .Ok(.Sound(find_sound(input)?)) } else { .Ok(.Packets(read_source(input)?)) } } catch {
+    let found: Result<Found, Bad> = try {
+        if encode { .Ok(.Sound(find_sound(input)?)) }
+        else if track is .Some(_) { .Ok(.Packets(read_matroska(input, track, first)?)) }
+        else { .Ok(.Packets(read_source(input)?)) }
+    } catch {
         Bad { why } => .Err(Bad { why })
         std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
     }
@@ -185,18 +189,19 @@ priv fn work(q: Asked, encode: bool, knobs: Knobs) needs { std.sys.Fs, std.sys.S
 }
 
 /// Runs one command with up to `width` threads; the answer is the exit status.
-pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    run_with_knobs(a, width, if !a.is_empty() && a[0] == "encode" { read_knobs() } else { Knobs {} })
+/// For Matroska decoding, `track` selects an absolute stream index.
+pub fn run(a: Vec<str>, width: u64, track: Option<u64> = .None, first: u64 = 0) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    run_with_knobs(a, width, if !a.is_empty() && a[0] == "encode" { read_knobs() } else { Knobs {} }, track, first)
 }
 
 /// Run with encoder settings chosen by the caller, independent of the process environment.
-pub fn run_with_knobs(a: Vec<str>, width: u64, knobs: Knobs) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_with_knobs(a: Vec<str>, width: u64, knobs: Knobs, track: Option<u64> = .None, first: u64 = 0) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if a.is_empty() || (a[0] != "decode" && a[0] != "encode") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     try {
-        work(read_flags(a, width)?, a[0] == "encode", knobs)?
+        work(read_flags(a, width)?, a[0] == "encode", knobs, track, first)?
         0
     } catch {
         Bad { why } => {

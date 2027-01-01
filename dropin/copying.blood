@@ -31,6 +31,8 @@ struct Lane {
     rest: i64
     /// Whether there are packets behind the end of the edit list.
     more: bool
+    /// Whether pictures are shown in another order than they are decoded.
+    mixed: bool
     /// How much earlier than the requested time a seek of this container looks for its key picture, in millionths of a second.
     pub seek_shift: u64 = 0
     /// Matroska starts sound at the first packet after the key picture's clock rather than the last one before it.
@@ -274,7 +276,7 @@ fn lane_of(m: mp4.Movie, s: Stream) -> Lane fails { Hand } {
         let rest = if kind_of(t) == .Audio && !t.edits.is_empty() { (clock ?? x.from) - x.from } else { 0 }
         // A pause in front runs on that clock too.
         let pause: i64 = if t.edits.is_empty() { 0 } else { x.from + x.shift }
-        Lane { rest, numbers: skip, stream: s, kind: kind_of(t), packets: move packets, shift: x.shift, lead: p.lead, scale: t.timescale, begin: std.num.max(first, x.from) + x.shift, clock: (clock ?? packets_begin) - pause, more }
+        Lane { rest, numbers: skip, stream: s, kind: kind_of(t), packets: move packets, shift: x.shift, lead: p.lead, scale: t.timescale, begin: std.num.max(first, x.from) + x.shift, clock: (clock ?? packets_begin) - pause, more, mixed: t.shifts.count > 0 }
     } catch {
         mp4.Bad { why } => fail hand(why)
         _ => ?
@@ -363,8 +365,8 @@ priv fn cut_lane(l: Lane, s: Span, key: Option<f64>) -> (u64, u64, i64) fails { 
     }
     if from >= end { fail hand("a stream would be empty") }
     if l.kind == .Video && l.more { fail hand("the pictures of the input go on behind the end of its edit list") }
-    // How long ffmpeg shows the last picture of a part follows from its idea of the usual distance.
-    if l.kind == .Video && (from > 0 || end < n) {
+    // How long ffmpeg shows the last picture of a part follows from its idea of the usual distance, unless each picture lasts until the next one is decoded.
+    if l.kind == .Video && l.mixed && (from > 0 || end < n) {
         if l.is_uneven() { fail hand("a part is cut out of pictures at uneven times") }
     }
     (from, end, zero)
@@ -433,7 +435,7 @@ priv fn merge(mut a: mp4.Movie, b: mp4.Movie) {
 
 /// Copies streams out of several MP4 and MOV files that play at the same time, such as a film and its new sound. Files with subtitles may be among them, and one Matroska file alone:
 /// with `texts` all subtitles become tracks of `mov_text`.
-pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: bool) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: bool) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
     let (movies, inputs): (Vec<mp4.Movie>, Vec<mp4.Input>) = ([], [])
     if c.inputs.len() > 8 { fail hand("there are more than 8 inputs") }
     let scripts: Vec<Option<Titles>> = []
@@ -556,7 +558,7 @@ pub fn add_words(mut m: mp4.Movie, mut inputs: Vec<mp4.Input>, move copied: Vec<
 }
 
 /// Copies from one MP4 or MOV file into another.
-pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool, carry: Carry = Carry {}) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
     let s = Span.take(mut c.inputs[0], mut c.outputs[0])?
     let (m, input) = open_movie(c.inputs[0].name)?
     let picks = choose_with(mut c.outputs[0], [[kind_of(t) for t in m.tracks]], false)?
@@ -564,9 +566,10 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     if !named { for p in picks { if kind_of(m.tracks[p.number]) == .Text { fail hand("there is no word about how subtitles are written") } } }
     if s.seek is .Some(_) || s.skip is .Some(_) || s.long is .Some(_) { for p in picks { if kind_of(m.tracks[p.number]) == .Text { fail hand("subtitles are cut") } } }
     if s.seek is .Some(_) && s.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
-    let pages: Vec<Page> = if p.m.info { [page_of_movie(c.inputs[0].name, m, input.size)?] } else { [] }
+    let camera = camera_of(m)
+    let pages: Vec<Page> = if p.m.info { [page_of_movie(c.inputs[0].name, m, input.size, .None, false, camera, true)?] } else { [] }
     check_format([mp4.tag_text(m.tracks[x.number].format) for x in picks], format)?
-    check_user_data(mut m, format)?
+    carry_over(mut m, camera, carry, format, c.inputs[0].name)?
     if format == "ipod" { for p in picks { if kind_of(m.tracks[p.number]) == .Video { fail hand("an M4A file with pictures") } } }
     if c.leftover() is .Some(x) { fail hand("$x is not used for copying here") }
     if start_of(m)? != 0.0 { fail hand("the input does not begin at zero") }
@@ -592,9 +595,11 @@ pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool
     }
     let old = m.brand == mp4.QUICKTIME || m.brand == 0
     if old && format != "mov" { for p in picks { plain_name(mut m, p.number) } }
+    // No language is the word `und` in MP4 and a number of its own in QuickTime.
+    if format == "mov" { for t in mut m.tracks { if t.language == 0x55C4 { t.language = 0x7FFF } } }
     m.brand = mp4.tag(match format { "mov" => "qt  ", "ipod" => "M4A ", _ => "isom" })
     let look = mp4.Look { timescale: 1000, titles: true }
-    told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", "")
+    told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", "", [], carry.none)
     try { save_movie([move input], m, move takes, look, place)? } catch {
         mp4.Bad { why } => fail hand(why)
         std.sys.IoError { .. } => fail hand("the output cannot be written")

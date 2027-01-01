@@ -17,15 +17,17 @@ pub struct Ask {
     /// Warnings are wanted, and errors.
     pub warnings: bool = true
     pub errors: bool = true
+    /// How the installed ffprobe writes, as far as that was asked.
+    pub layout: Option<Layout> = .None
 }
 
 /// A name of a plain local file, with nothing that ffprobe takes for a protocol.
 priv fn is_plain(name: str) -> bool {
     let b: [u8] = name
     if b.len() == 0 || b[0] == '-' { return false }
-    for x in b {
+    for x in b[dropin.system.drive_of(b)..] {
         if x == ':' { return false }
-        if x == '/' || x == '.' { break }
+        if dropin.system.is_slash(x) || x == '.' { break }
     }
     true
 }

@@ -28,22 +28,38 @@ pub struct Film {
     pub shift: i64
 }
 
-/// The headers of a film, and the number of its one track of pictures. The tables with the packets are not read yet.
+/// With several video tracks, only a single numbered map picks one.
+/// Leave the choice to FFmpeg for commands that do not handle those films.
+fn picture_map(maps: Vec<str>, indexed: bool) -> Option<u64> fails { Hand } {
+    if maps.is_empty() { return .None }
+    if maps.len() != 1 { fail hand("several -map options for pictures") }
+    let s = maps[0]
+    if s == "0:v" || (!indexed && s == "0:v:0") { return .None }
+    if indexed && s.starts_with("0:v:") {
+        let n = whole_of(s[4..], "the video stream in -map")?
+        if s == "0:v:$n" { return .Some(n) }
+    }
+    fail hand("-map $s for pictures")
+}
+
+/// The headers of a film and the number of its chosen track of pictures.
+/// `video` counts video streams only. `track` in the result counts all streams.
 /// `told` says that a text about the input will be wanted.
-pub fn look_at_film(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Fs } fails { Hand } {
+pub fn look_at_film(path: str, told: bool, r: Option<Request>, video: Option<u64> = .None) -> Opened needs { std.sys.Env, std.sys.Fs } fails { Hand } {
     if container_of(path)? == .Matroska {
+        if (video ?? 0) != 0 { fail hand("video stream selection in Matroska") }
         let x = open_matroska(path, told, r)?
         let _ = Coded.of(x.movie.tracks[0].codec)?
         return x
     }
     let (m, input) = open_movie(path)?
-    let found: Option<u64> = .None
-    for i in 0..m.tracks.len() {
-        if kind_of(m.tracks[i]) != .Video { continue }
-        if found is .Some(_) { fail hand("$path has several tracks of pictures") }
-        found = .Some(i)
-    }
-    let .Some(k) = found else { fail hand("$path has no pictures") }
+    let videos = [i for i in 0..m.tracks.len() if kind_of(m.tracks[i]) == .Video]
+    if videos.is_empty() { fail hand("$path has no pictures") }
+    if videos.len() > 1 && video is .None { fail hand("$path has several tracks of pictures") }
+    let n = video ?? 0
+    if n >= videos.len() { fail hand("$path has no video stream 0:v:$n") }
+    let k = videos[n]
+    if videos.len() > 1 && m.tracks[k].codec != "hevc" { fail hand("the chosen track of pictures is not HEVC") }
     if tags_of_movie(m).cover { fail hand("$path has a cover") }
     check_movie(m, [k], false)?
     let codec = Coded.of(m.tracks[k].codec)?
@@ -63,11 +79,13 @@ pub fn look_at_film(path: str, told: bool, r: Option<Request>) -> Opened needs {
     Opened { others: m.tracks.len() - 1, movie: move m, input: move input, track: k, number: k }
 }
 
-/// Everything about a film that its headers tell. Only still picture
-/// extraction applies the display matrix; other jobs must refuse it.
-pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64, pictures: bool = false) -> Film needs { std.sys.Fs } fails { Hand } {
+@derive(Copy, Eq)
+pub enum Turning { Refuse, Still, Encode }
+
+/// Only opt in when the caller uses the display size and turns the planes.
+pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64, turning: Turning = .Refuse) -> Film needs { std.sys.Fs } fails { Hand } {
     let l = lane_of(m, Stream { input: 0, number: k })?
-    let (sheet, looks, rotation) = sheet_of(path, m, k, l.packets[0].pos, pictures) catch {
+    let (sheet, looks, rotation) = sheet_of(path, m, k, l.packets[0].pos, turning) catch {
         mp4.Bad { why } => fail hand("$path: $why")
         Hand { why } => fail hand(why)
     }
@@ -172,15 +190,15 @@ fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
 }
 
 /// What the pictures of a track are like in memory. `place` is where its first packet lies.
-priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64, pictures: bool) -> (Sheet, Looks, Rotation) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64, turning: Turning) -> (Sheet, Looks, Rotation) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
     let rotation = rotation_of(m, m.tracks[k].track_header, .Track)?
-    if rotation_of(m, m.header, .Movie)? != .Upright || (!pictures && rotation != .Upright) { fail hand("the pictures of $path are turned") }
+    if rotation_of(m, m.header, .Movie)? != .Upright || (turning == .Refuse && rotation != .Upright) { fail hand("the pictures of $path are turned") }
     let (fd, _) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let start = if m.tracks[k].codec == "vp9" { piece(fd, place, 64)?.view_of().to_vec() } else { Vec<u8>.new() }
     let (x, pixel, _) = looks_of_track(m, k, start)?
     let (across, down) = pixel ?? (x.across, x.down)
-    if across != down && across != 0 { fail hand("the pixels of $path are not square") }
+    if across != down && across != 0 && (turning != .Encode || rotation == .Upright || down == 0) { fail hand("the pixels of $path are not square") }
     let space = match x.matrix { 1 => "bt709", 5 => "bt470bg", 6 => "smpte170m", 9 => "bt2020nc", 2 => "unknown", _ => fail hand("$path has colours of the kind ${x.matrix}") }
     let (depth, tall) = x.depth()?
     if rotation != .Upright && (tall || x.fields) { fail hand("the turned pictures of $path are 4:2:2 or interlaced") }
@@ -344,7 +362,7 @@ priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, 
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if many > 1 { for _ in 0..many { tasks.push_linear(fork { crew.work(d) }) } }
         let painting = if sharing { std.num.min(threads, std.num.max(2u64, (threads + 2) / 3)) } else { threads }
-        let makers = std.num.min(painting, w.most ?? painting)
+        let makers = if to.tile is .Some(_) { 1 } else { std.num.min(painting, w.most ?? painting) }
         for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, f.rotation, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
         let r = try pass_on(f, w, from, crew, mut eyes, late, d, queue, trouble, front, trays, mut pulse)
         std.sync.Channel.close(queue)
@@ -396,7 +414,20 @@ fn stage_picture(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
 /// One thread that makes files until there are no more pictures.
 priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotation: Rotation, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
     let r = try {
-        let press = Press.new(rotation.display(s), to)?
+        let shown = rotation.display(s)
+        let from = shown.clone()
+        if to.crop is .Some(box) {
+            from.w = box.w
+            from.h = box.h
+        }
+        let cell = Finish { ..to }
+        let canvas = Vec<u8>.new()
+        if to.tile is .Some(t) {
+            cell.paper = .Plain
+            cell.pixels = if to.paper == .Png { .Rgb } else { .Own }
+            canvas = t.blank(s, to.paper)
+        }
+        let press = Press.new(from, cell)?
         let turned = Vec<u8>.new()
         let (raw, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         loop {
@@ -408,9 +439,15 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotat
             if fits { frame.write(mut raw) }
             crew.give_back(move frame)
             if !fits { fail hand("the pictures change their size") }
-            if rotation == .Upright { press.make(raw.view_of(), mut out)? } else {
-                rotation.apply(s, raw.view_of(), mut turned)?
-                press.make(turned, mut out)?
+            if rotation != .Upright { rotation.apply(s, raw.view_of(), mut turned)? }
+            let src = if rotation == .Upright { raw.view_of() } else { turned.view_of() }
+            if to.crop is .Some(box) {
+                let cut = crop_planes(shown, box, src)?
+                press.make(cut, mut out)?
+            } else { press.make(src, mut out)? }
+            if to.tile is .Some(t) {
+                for i in first..first + count { t.put(i, to, out.view_of(), mut canvas) }
+                continue
             }
             if door is .Some(x) {
                 let (mine, next) = (turn % TURNS, (turn + 1) % TURNS)
@@ -439,6 +476,12 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, rotat
                     } else { stage_picture("$folder/$i", out.view_of())? }
                 } catch { std.sys.IoError { .. } => fail hand("the output cannot be written") }
             }
+        }
+        if to.tile is .Some(t) {
+            let sheet = Sheet { w: t.w, h: t.h, grain: if to.paper == .Png { .Rgb } else { .Planar }, ..s.clone() }
+            let final = Press.new(sheet, Finish { w: t.w, h: t.h, tile: .None, ..to })?
+            final.make(canvas, mut out)?
+            stage_picture("$folder/0", out.view_of()) catch { _ => fail hand("the sheet cannot be written") }
         }
     }
     if r is .Err(Hand { why }) { trouble.with { mut t => if t == "" { t = why.clone() } } }

@@ -23,9 +23,24 @@ standard output. `-smear_say` also enables routing diagnostics.
 | `SMEAR_FFMPEG=/path/to/ffmpeg` | Select a specific fallback executable. |
 | `SMEAR_FFPROBE=/path/to/ffprobe` | Select the fallback for [smear-probe](ffprobe.md). |
 
-The default policy prefers FFmpeg for some encodes, including MP3 and Opus.
+The default policy prefers FFmpeg for some encodes, including Opus and MP3
+settings outside the measured native range. See [MP3](mp3.md#default-route-in-smear).
 Encoder names select compatible options. Different encoders can produce
 different files and quality at the same settings.
+
+## Choose a video track
+
+For an MP4 or MOV with several video tracks, select one HEVC stream for
+raw video or PNG output. In a file with HEVC, AAC and HEVC in that order,
+`0:v:1` selects stream 2. The number counts all video codecs from zero.
+
+```sh
+SMEAR_SAY=1 smear -i dual.mp4 -map 0:v:0 -f rawvideo first.yuv
+SMEAR_SAY=1 smear -i dual.mov -map 0:v:1 -frames:v 1 -vf scale=384:-2 second.png
+```
+
+With several video tracks, the default choice, `-map 0:v`, multiple maps
+and selection of another codec still go to FFmpeg for these outputs.
 
 ## HTTPS on Linux
 
@@ -39,6 +54,10 @@ blood build dropin.tls.main --release -o build/smear-tls
 ```
 
 If the helper is unavailable, FFmpeg handles HTTPS inputs.
+
+## Windows
+
+See [smear on Windows](windows.md).
 
 ## Use a different executable name
 

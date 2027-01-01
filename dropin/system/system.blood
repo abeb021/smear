@@ -9,6 +9,7 @@ pub shareable extern service Kernel {
     fn umask(mask: u32) -> u32 = "umask"
     @target(os = "macos") fn attrs(path: std.ffi.CStr, @ptr wanted: [u32], @ptr mut out: [u32], size: u64, options: u32) -> i32 fails { std.os.Errno } = "getattrlist"
     @target(os = "macos") fn listxattr(path: std.ffi.CStr, @ptr mut out: [u8], size: u64, options: i32) -> i64 fails { std.os.Errno } = "listxattr"
+    @target(os = "linux") fn llistxattr(path: std.ffi.CStr, @ptr mut out: [u8], size: u64) -> i64 fails { std.os.Errno } = "llistxattr"
     @target(os = "linux") fn statx(folder: i32, path: std.ffi.CStr, flags: i32, want: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx"
     fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
@@ -33,6 +34,25 @@ pub shareable extern service Kernel {
     @target(os = "linux") fn close_range(first: u32, last: u32, flags: u32) -> i32 fails { std.os.Errno } = "close_range"
     fn geteuid() -> u32 = "geteuid"
     fn getegid() -> u32 = "getegid"
+    // The calls for Windows are in native/windows.c. Handles are numbers there, and a program that is started gets them by number.
+    @target(os = "windows") fn win_pipe(@ptr mut ends: [i32]) -> i32 = "smear_win_pipe"
+    @target(os = "windows") fn win_close(handle: i32) = "smear_win_close"
+    @target(os = "windows") fn win_read(handle: i32, mut to: [u8]) -> i64 = "smear_win_read"
+    @target(os = "windows") fn win_write(handle: i32, from: [u8]) -> i32 = "smear_win_write"
+    @target(os = "windows") fn win_write_out(from: [u8]) -> i32 = "smear_win_write_out"
+    @target(os = "windows") fn win_count_up(handle: i32, at: u64, by: u64) = "smear_win_count_up"
+    @target(os = "windows") fn win_is_terminal(fd: i32) -> i32 = "smear_win_is_terminal"
+    @target(os = "windows") fn win_stdin_place() -> i64 = "smear_win_stdin_place"
+    @target(os = "windows") fn win_stdin_rewind(at: i64) = "smear_win_stdin_rewind"
+    @target(os = "windows") fn win_part(mut to: [u8]) -> i64 = "smear_win_part"
+    @target(os = "windows") fn win_split(text: std.ffi.CStr, note: i32, @ptr mut how: [i32]) = "smear_win_split"
+    @target(os = "windows") fn win_broom(text: std.ffi.CStr, from: i32) -> i32 = "smear_win_broom"
+    @target(os = "windows") fn win_feed(file: std.ffi.CStr, folder: std.ffi.CStr) = "smear_win_feed"
+    @target(os = "windows") fn win_become(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "smear_win_become"
+    @target(os = "windows") fn win_run_quietly(path: std.ffi.CStr, @ptr args: [u64]) -> i32 = "smear_win_run_quietly"
+    @target(os = "windows") fn win_run_past(path: std.ffi.CStr, @ptr args: [u64], skip: u64, @ptr mut left: [u64]) -> i32 = "smear_win_run_past"
+    @target(os = "windows") fn win_is_ordinary(path: std.ffi.CStr) -> i32 = "smear_win_is_ordinary"
+    @target(os = "windows") fn win_exit(status: i32) = "smear_win_exit"
 }
 
 /// Runs the program at `path` with these arguments, the first of which is its own name. Only a failure comes back.
@@ -41,6 +61,10 @@ pub shareable extern service Kernel {
 /// ends are what they would be if the other program had been started at once. The Blood runtime ignores no signals, and a handler does
 /// not outlive this call, so signals are as they were too.
 pub fn replace_by(path: [u8], args: Vec<std.bytes.Bytes>) -> std.os.Errno needs { Kernel } {
+    if std.os.target() is .Windows { win_replace_by(path, args) } else { unix_replace_by(path, args) }
+}
+
+priv fn unix_replace_by(path: [u8], args: Vec<std.bytes.Bytes>) -> std.os.Errno needs { Kernel } {
     provide { std.mem.Arena } {
         let r = try {
             let name = std.ffi.CStr.from_bytes(path)?
@@ -58,13 +82,15 @@ pub fn replace_by(path: [u8], args: Vec<std.bytes.Bytes>) -> std.os.Errno needs 
     }
 }
 
-pub fn is_terminal(fd: i32) -> bool needs { Kernel } { Kernel.isatty(fd) == 1 }
+pub fn is_terminal(fd: i32) -> bool needs { Kernel } { if std.os.target() is .Windows { Kernel.win_is_terminal(fd) != 0 } else { Kernel.isatty(fd) == 1 } }
 
 /// Which permissions new files do not get. The call can only be asked by setting it, so it is set back at once; no other thread runs then.
 pub fn mask() -> u32 needs { Kernel } {
-    let old = Kernel.umask(0o022)
-    let _ = Kernel.umask(old)
-    old
+    if std.os.target() is .Windows { 0o022 } else {
+        let old = Kernel.umask(0o022)
+        let _ = Kernel.umask(old)
+        old
+    }
 }
 
 priv const FOLDER_ATTRS: u32 = 0x8000_0000 | 0x8000 | 0x10000
@@ -102,6 +128,10 @@ priv fn group_of(folder: str) -> Option<u32> needs { Kernel } fails { std.os.Err
 /// Whether the file at `path`, not followed when it is a link, has the owner and the group that a new file of this process gets in `folder`. Places of the
 /// fields as in statx(2): `stx_uid` at byte 20 and `stx_gid` at byte 24.
 pub fn is_mine(path: str, folder: str) -> bool needs { Kernel } {
+    if std.os.target() is .Windows { win_is_ordinary(path) } else { unix_is_mine(path, folder) }
+}
+
+priv fn unix_is_mine(path: str, folder: str) -> bool needs { Kernel } {
     let d = [0u8; 256]
     provide { std.mem.Arena } {
         try {
@@ -123,7 +153,15 @@ pub fn is_mine(path: str, folder: str) -> bool needs { Kernel } {
                 return n == 0 || (n == 21 && std.bytes.eq(d[..21], b"com.apple.provenance\x00"))
             }
             // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS.
-            if std.os.target() is .Linux { let _ = Kernel.statx(-100, name, 0x100, 0x7FF, mut d)? } else { return false }
+            if std.os.target() is .Linux {
+                // Replacing a file would discard its labels and access list too. Only accept the label that SELinux gives every file.
+                let n = try { Kernel.llistxattr(name, mut d, 256)? } catch {
+                    // EOPNOTSUPP: this disk keeps no attributes.
+                    std.os.Errno { code } => if code == 95 { 0 } else { return false }
+                }
+                if n != 0 && !(n == 17 && std.bytes.eq(d[..17], b"security.selinux\x00")) { return false }
+                let _ = Kernel.statx(-100, name, 0x100, 0x7FF, mut d)?
+            } else { return false }
         } catch {
             std.os.Errno { .. } => return false
             std.Malformed { .. } => return false
@@ -134,6 +172,11 @@ pub fn is_mine(path: str, folder: str) -> bool needs { Kernel } {
 
 /// Gives a new file the rights that files usually get: those of the mask of this process.
 pub fn usual_rights(path: str) -> bool needs { Kernel } {
+    // On Windows a new file has the rights that its folder hands down.
+    if std.os.target() is .Windows { true } else { unix_usual_rights(path) }
+}
+
+priv fn unix_usual_rights(path: str) -> bool needs { Kernel } {
     let mode = 0o666 & (0o777 ^ mask())
     provide { std.mem.Arena } {
         try {
@@ -148,13 +191,25 @@ pub fn usual_rights(path: str) -> bool needs { Kernel } {
 }
 
 /// The place of standard input in its file, or nothing when it is a pipe.
-pub fn place_of_stdin() -> Option<i64> needs { Kernel } { try { .Some(Kernel.seek(0, 0, 1)?) } catch { std.os.Errno { .. } => .None } }
+pub fn place_of_stdin() -> Option<i64> needs { Kernel } {
+    if std.os.target() is .Windows {
+        let at = Kernel.win_stdin_place()
+        if at < 0 { .None } else { .Some(at) }
+    } else {
+        try { .Some(Kernel.seek(0, 0, 1)?) } catch { std.os.Errno { .. } => .None }
+    }
+}
 
 /// Puts standard input back to a place in its file.
-pub fn rewind_stdin(at: i64) needs { Kernel } { let _ = Kernel.seek(0, at, 0) ?? 0 }
+pub fn rewind_stdin(at: i64) needs { Kernel } { if std.os.target() is .Windows { Kernel.win_stdin_rewind(at) } else { let _ = Kernel.seek(0, at, 0) ?? 0 } }
+
+/// Makes the file `in` of this folder, and behind it what is still to come through standard input, the new standard input. The folder goes away with it.
+pub fn feed_stdin(folder: str) needs { Kernel } {
+    if std.os.target() is .Windows { win_feed_stdin(folder) } else { run_into_stdin("cat -- '$folder/in' -; rm -rf -- '$folder'") }
+}
 
 /// Starts a shell with this script, which has the standard input of this process, and makes what it writes the new standard input.
-pub fn feed_stdin(script: str) needs { Kernel } {
+priv fn run_into_stdin(script: str) needs { Kernel } {
     provide { std.mem.Arena } {
         try {
             let texts = [std.ffi.CStr.from_str("/bin/sh")?, std.ffi.CStr.from_str("-c")?, std.ffi.CStr.from_str(script)?]
@@ -204,7 +259,13 @@ priv const TERM: i32 = 15
 ///
 /// The parent passes the signals that ask to stop on to the child, so both end together, and it can clean up. It has only one thread, so waiting for signals is safe there. When it goes on, all
 /// signals are as they were: the program that it may become is started with the same ones.
-pub fn split() -> Option<End> needs { Kernel } {
+///
+/// Windows cannot split a process. There the child is this program anew, with the same words: it finds `text` with [[part]] and never comes here.
+pub fn split(text: str, note: Note) -> Option<End> needs { Kernel } {
+    if std.os.target() is .Windows { .Some(win_split(text, note)) } else { unix_split() }
+}
+
+priv fn unix_split() -> Option<End> needs { Kernel } {
     // SIGCHLD, SIG_BLOCK, SIG_SETMASK from sys/signal.h. The set fits in the low 32 bits on both targets.
     let (chld, block, restore): (i32, i32, i32) = if std.os.target() is .MacOs { (20, 1, 3) } else { (17, 0, 2) }
     let watched: [u64; 16] = [0; 16]
@@ -246,6 +307,11 @@ pub fn split() -> Option<End> needs { Kernel } {
 
 /// Holds back the signals that ask to stop, or lets them through again. Threads that begin later do the same, so this has to come first; then `std.sys.Signals` can tell of them.
 pub fn hold_signals(on: bool) needs { Kernel } {
+    // Windows calls a function in a thread of its own for them, so there is nothing to hold back.
+    if std.os.target() is .Windows { let _ = on } else { unix_hold_signals(on) }
+}
+
+priv fn unix_hold_signals(on: bool) needs { Kernel } {
     let (set, old): ([u64; 16], [u64; 16]) = ([0; 16], [0; 16])
     for n in [INT, TERM] { set[0] |= 1u64 << (n - 1).to_u64() }
     // SIG_BLOCK is 0 and SIG_UNBLOCK 1.
@@ -253,7 +319,7 @@ pub fn hold_signals(on: bool) needs { Kernel } {
 }
 
 /// Ends the child at once, without what a program does when it ends in good order: that is the parent's.
-pub fn leave(status: i32) needs { Kernel } { Kernel.exit_now(status) }
+pub fn leave(status: i32) needs { Kernel } { if std.os.target() is .Windows { Kernel.win_exit(status) } else { Kernel.exit_now(status) } }
 
 /// A pipe from the child to its parent for one short text. The parent reads it when the child has ended, so it has to fit into the pipe.
 @derive(Copy)
@@ -261,27 +327,43 @@ pub struct Note { priv from: i32, priv to: i32 }
 
 pub fn Note.new() -> Note needs { Kernel } {
     let ends = [0i32; 2]
-    let _ = Kernel.pipe(mut ends) catch { std.os.Errno { .. } => return Note { from: -1, to: -1 } }
+    if std.os.target() is .Windows {
+        if Kernel.win_pipe(mut ends) != 0 { return Note { from: -1, to: -1 } }
+    } else {
+        let _ = Kernel.pipe(mut ends) catch { std.os.Errno { .. } => return Note { from: -1, to: -1 } }
+    }
     Note { from: ends[0], to: ends[1] }
 }
 
 pub fn Note.write(n: Note, text: str) needs { Kernel } {
     let b: [u8] = text
-    let _ = Kernel.write(n.to, b[..std.num.min(b.len(), 2000)]) ?? 0
+    let short = b[..std.num.min(b.len(), 2000)]
+    if std.os.target() is .Windows { let _ = Kernel.win_write(n.to, short) } else { let _ = Kernel.write(n.to, short) ?? 0 }
 }
 
 /// What the child wrote, all of it one behind the other. Also closes the pipe, so that the next program does not get it.
 pub fn Note.read(n: Note) -> str needs { Kernel } {
     if n.from < 0 { return "" }
-    let _ = Kernel.close(n.to) ?? 0
     let d = [0u8; 4096]
-    let got = Kernel.read(n.from, mut d) catch { std.os.Errno { .. } => 0 }
-    let _ = Kernel.close(n.from) ?? 0
+    let got: i64 = 0
+    if std.os.target() is .Windows {
+        Kernel.win_close(n.to)
+        got = Kernel.win_read(n.from, mut d)
+        Kernel.win_close(n.from)
+    } else {
+        let _ = Kernel.close(n.to) ?? 0
+        got = Kernel.read(n.from, mut d) catch { std.os.Errno { .. } => 0 }
+        let _ = Kernel.close(n.from) ?? 0
+    }
     std.text.from_utf8_lossy(d[..std.num.clamp(got, 0, 4096).to_u64()])
 }
 
-/// Writes all bytes to an open file and gives the number of the error that stopped it, or zero. A reader that has left is such an error too, and not the end of this process.
-pub fn write_all(fd: i32, d: [u8]) -> i32 needs { Kernel } {
+/// Writes all bytes to standard output and gives the number of the error that stopped it, or zero. A reader that has left is such an error too, and not the end of this process.
+pub fn write_out(d: [u8]) -> i32 needs { Kernel } {
+    if std.os.target() is .Windows { Kernel.win_write_out(d) } else { unix_write_all(1, d) }
+}
+
+priv fn unix_write_all(fd: i32, d: [u8]) -> i32 needs { Kernel } {
     // SIGPIPE is 13 and SIG_IGN 1. Only the child that does the job gets here, so nothing has to be put back.
     let _ = Kernel.signal(13, 1)
     let at: u64 = 0
@@ -305,6 +387,15 @@ pub fn write_all(fd: i32, d: [u8]) -> i32 needs { Kernel } {
 
 /// Adds to a number of eight bytes, the low one first, at a place in a small open file. Only one thread at a time may do that.
 pub fn count_up(fd: i32, at: i64, by: u64) needs { Kernel } {
+    if std.os.target() is .Windows { Kernel.win_count_up(fd, at.to_u64(), by) } else { unix_count_up(fd, at, by) }
+}
+
+/// The number by which [[count_up]] knows an open file. Blood has a table of its own for Windows, of which the system knows nothing.
+pub fn number_of(fd: std.os.Fd) -> i32 {
+    if std.os.target() is .Windows { std.os.with_win32_handle(fd.borrow(), { h => (h & 0x7FFF_FFFF).to_i32() }) ?? -1 } else { fd.borrow().raw_fd() }
+}
+
+priv fn unix_count_up(fd: i32, at: i64, by: u64) needs { Kernel } {
     let d = [0u8; 8]
     let _ = Kernel.pread(fd, mut d, at) ?? 0
     let n = std.bytes.load_u64_le(d, 0) + by
@@ -314,6 +405,10 @@ pub fn count_up(fd: i32, at: i64, by: u64) needs { Kernel } {
 
 /// Runs a program with one word and nothing to write to. Gives its status, or 127.
 pub fn run_quietly(path: str, word: str) -> i32 needs { Kernel } {
+    if std.os.target() is .Windows { win_run_quietly(path, word) } else { unix_run_quietly(path, word) }
+}
+
+priv fn unix_run_quietly(path: str, word: str) -> i32 needs { Kernel } {
     provide { std.mem.Arena } {
         try {
             let texts = [std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_str(word)?]
@@ -341,6 +436,10 @@ pub fn run_quietly(path: str, word: str) -> i32 needs { Kernel } {
 /// Runs another program, leaves out the first `skip` bytes that it writes to standard output and passes the rest on. Gives its status, 128 and the number of a signal that ended it, and how many
 /// of the bytes to be left out did not come.
 pub fn run_past(path: str, args: Vec<std.bytes.Bytes>, skip: u64) -> (u8, u64) needs { Kernel } {
+    if std.os.target() is .Windows { win_run_past(path, args, skip) } else { unix_run_past(path, args, skip) }
+}
+
+priv fn unix_run_past(path: str, args: Vec<std.bytes.Bytes>, skip: u64) -> (u8, u64) needs { Kernel } {
     provide { std.mem.Arena } {
         try {
             let name = std.ffi.CStr.from_str(path)?
@@ -369,7 +468,7 @@ pub fn run_past(path: str, args: Vec<std.bytes.Bytes>, skip: u64) -> (u8, u64) n
                 let n = got.to_u64()
                 let off = std.num.min(left, n)
                 left -= off
-                if off < n && write_all(1, d[off..n]) != 0 { break }
+                if off < n && unix_write_all(1, d[off..n]) != 0 { break }
             }
             // Closed before the end, this end lets the other program see that nobody reads.
             let _ = Kernel.close(ends[0]) ?? 0
@@ -395,7 +494,13 @@ pub struct Broom { priv to: i32 = -1, priv pid: i32 = -1 }
 /// [[leave]]. Here it gives the broom, which [[Broom.dismiss]] sends away.
 ///
 /// It has a session of its own, so that a signal for the whole group does not reach it, and none of the open files, so that nobody waits for it at the end of a pipe.
-pub fn Broom.new() -> Option<Broom> needs { Kernel } {
+///
+/// On Windows it is this program anew, as in [[split]]: it finds `text` with [[part]] and waits with [[wait_for_end]].
+pub fn Broom.new(text: str) -> Option<Broom> needs { Kernel } {
+    if std.os.target() is .Windows { .Some(win_broom(text)) } else { unix_broom() }
+}
+
+priv fn unix_broom() -> Option<Broom> needs { Kernel } {
     let ends = [0i32; 2]
     let _ = Kernel.pipe(mut ends) catch { std.os.Errno { .. } => return .Some(Broom {}) }
     let pid = Kernel.fork() catch { std.os.Errno { .. } => -1 }
@@ -421,6 +526,16 @@ pub fn Broom.new() -> Option<Broom> needs { Kernel } {
 
 /// Sends the small process away. With `wait` until it is gone, so that a program which comes next in this process does not find a child; without that this process has to end at once.
 pub fn Broom.dismiss(b: Broom, wait: bool) needs { Kernel } {
+    if std.os.target() is .Windows {
+        // It is nobody's child there that counts, so nobody has to wait for it.
+        if b.to >= 0 {
+            let _ = Kernel.win_write(b.to, [1u8])
+            Kernel.win_close(b.to)
+        }
+    } else { b.unix_dismiss(wait) }
+}
+
+priv fn Broom.unix_dismiss(b: Broom, wait: bool) needs { Kernel } {
     if b.to < 0 { return }
     // Somebody may have ended it: that must not end this process.
     let before = Kernel.signal(13, 1)

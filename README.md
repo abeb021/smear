@@ -2,7 +2,7 @@
 
 # smear
 
-**smear** is a media toolkit for Linux and macOS written in [Blood](https://github.com/anomalyco/blood).
+**smear** is a media toolkit for Linux, macOS and Windows written in [Blood](https://github.com/anomalyco/blood).
 Use familiar FFmpeg arguments to trim video, change containers, extract audio,
 make thumbnails or encode a new file. If smear can’t handle a whole command
 itself, it passes the original arguments to an installed FFmpeg.
@@ -60,6 +60,7 @@ export PATH="$PWD/build:$PATH"
 | Platform | Build |
 | --- | --- |
 | Linux x86-64 with AVX2 | The command above builds the CLI. [Add HTTPS support](docs/dropin.md) with `dropin.tls.main` and OpenSSL 3. |
+| Windows x86-64 with AVX2 | Build from source, see [Windows](docs/windows.md). HTTPS inputs go to FFmpeg. |
 | macOS on Apple silicon | Use the same CLI build. For frame interpolation and HDR conversion, see the [separate Mac GPU tool](docs/mac-gpu.md). |
 
 ## Try it

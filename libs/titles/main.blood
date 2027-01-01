@@ -180,7 +180,7 @@ pub enum Caption {
     File(str)
 }
 
-pub fn Caption.open(c: Caption, font: str, w: u64, h: u64, rate: u64, per: u64, full: bool) -> Burner needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+pub fn Caption.open(c: Caption, font: str, w: u64, h: u64, rate: u64, per: u64, full: bool, matrix: Option<Space> = .None) -> Burner needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
     if w == 0 || h == 0 || w > MOST_SIDE || h > MOST_SIDE || rate == 0 || per == 0 { fail Bad { why: "invalid caption dimensions or rate" } }
     let film = Film { w, h, rate, per, head: [] }
     let q = Asked { fonts: [font.clone()], full, threads: std.tasks.Tasks.width(), colour: (0xFFFFFF, 255), edge: (0, 255), back: (0, 128) }
@@ -198,6 +198,7 @@ pub fn Caption.open(c: Caption, font: str, w: u64, h: u64, rate: u64, per: u64, 
         }
     }
     let show = show_of(q, film)?
+    if matrix is .Some(space) { show.space = space.with_range(full) }
     if !show.check()?.is_empty() { fail Bad { why: "the chosen font lacks a requested letter" } }
     if c is .Line(text, x, y, size, _) {
         // drawtext puts the top of the actual letters at y, not the line box.

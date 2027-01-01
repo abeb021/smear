@@ -1,0 +1,78 @@
+/// The steady rate behind the uneven times that a camera gives its pictures.
+///
+/// A phone writes down when each picture was taken, so the distances between them differ a little while the rate is meant to be 30 or 60. ffmpeg names one rate for such a film ("tbr"). How it
+/// chooses was not looked up but measured on made films: nearly always it names the usual rate to whose places the times keep the steadiest distance. Close calls, as between 30 and 30000/1001,
+/// can go either way there, so nothing is said here unless one rate fits much better than every other.
+namespace dropin
+
+/// So many distances are looked at, one number after the other.
+priv const LOOKS: [u64; 6] = [20, 30, 45, 60, 90, 150]
+
+/// The mean square by which times stray from the places of a rate, wherever the first place is. In parts of a place, so 1/12 is no order at all.
+priv fn stray(times: [f64], rate: f64) -> f64 {
+    let best: f64 = 1.0
+    // Times near the middle between two places would fall to either side, so they are counted from there once.
+    for half in [0.0f64, 0.5] {
+        let (sum, squares): (f64, f64) = (0.0, 0.0)
+        for t in times {
+            let x = t * rate + half
+            let off = x - std.f64.floor(x + 0.5)
+            sum += off
+            squares += off * off
+        }
+        let n = times.len().to_f64()
+        best = std.f64.min(best, squares / n - sum / n * (sum / n))
+    }
+    best
+}
+
+/// Usual rates and those between them that ffmpeg considers too: twelfths up to 31, whole ones up to 60, and a few more.
+priv fn usual_rates() -> Vec<Rate> {
+    let out: Vec<Rate> = [Rate { n: 24000, per: 1001 }, Rate { n: 30000, per: 1001 }, Rate { n: 60000, per: 1001 }, Rate { n: 80 }, Rate { n: 120 }, Rate { n: 240 }]
+    for k in 144..373u64 {
+        let g = mp4.gcd(k, 12)
+        out.push(Rate { n: k / g, per: 12 / g })
+    }
+    for k in 32..61u64 { out.push(Rate { n: k }) }
+    out
+}
+
+/// The rate of pictures with these distances, each with the number of times that it follows itself, in units of one in `scale` seconds; nothing when it is a close call.
+fn steady_rate(steps: Vec<(u64, u64)>, scale: u64) -> Option<Rate> {
+    let most = LOOKS[LOOKS.len() - 1]
+    let (times, at): (Vec<f64>, u64) = ([], 0)
+    for (n, each) in steps {
+        for _ in 0..n {
+            if times.len() >= most { break }
+            at += each
+            times.push(at.to_f64() / scale.to_f64())
+        }
+    }
+    // The last length leads to no picture.
+    if times.len() < most { times.truncate(times.len().saturating_sub(1)) }
+    if times.len() < LOOKS[0] || scale == 0 || times[0] <= 0.0 { return .None }
+    let rates = usual_rates()
+    let found: Option<Rate> = .None
+    for look in LOOKS {
+        let n = std.num.min(look, times.len())
+        let (first, second): (f64, f64) = (1.0, 1.0)
+        let rate = Rate { n: 0 }
+        for r in rates {
+            let per_second = r.n.to_f64() / r.per.to_f64()
+            // A rate far above the mean fits anything.
+            if per_second * times[n - 1] >= 1.25 * n.to_f64() { continue }
+            let x = stray(times.view_of()[..n], per_second)
+            if x < first {
+                second = first
+                first = x
+                rate = r
+            } else if x < second { second = x }
+        }
+        // It has to fit three times better than every other, and from the first look on.
+        if first > 0.002 || second <= 3.0 * first + 0.0000001 { return .None }
+        if found is .Some(f) { if f.n != rate.n || f.per != rate.per { return .None } }
+        found = .Some(rate)
+        if look >= times.len() { break }
+    }
+    found
+}

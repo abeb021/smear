@@ -25,7 +25,7 @@ pub fn step_of(ns: u64) -> (u64, u64) {
     (ns / g, 1_000_000_000 / g)
 }
 
-pub fn open_matroska(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Fs } fails { Hand } {
+pub fn open_matroska(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Env, std.sys.Fs } fails { Hand } {
     let (fd, input) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     try {
@@ -57,13 +57,14 @@ pub fn open_matroska(path: str, told: bool, r: Option<Request>) -> Opened needs 
         let page: Option<Page> = if told { .Some(page_of_matroska(path, f, fd, input.size)?) } else { .None }
         let tick = f.tick
         if tick == 0 || 1_000_000_000 % tick != 0 { fail hand("the input counts time in an unusual way") }
-        // The first packet of all streams is the start; sound has a part in front that is not heard, and it counts.
+        // The first packet of all streams is the start; sound has a part in front that is not heard, and it counted before FFmpeg 8.1.
+        let timing = installed_timing()
         let start = std.i64.MAX
         for t in f.tracks {
             if t.kind == 17 { continue }
             if t.packets.is_empty() { fail hand("a track of the input is empty") }
             if t.delay > 10_000_000_000 { fail hand("the input tells an impossible time") }
-            start = std.num.min(start, t.packets[0].begin() - ((t.delay + tick / 2) / tick).to_i64())
+            start = std.num.min(start, t.packets[0].begin() - ((start_delay(t, timing) + tick / 2) / tick).to_i64())
         }
         let others = f.tracks.len() - 1
         let t = f.tracks[k]

@@ -42,8 +42,16 @@ def check(binary, root):
     assert (root / "out.opus").read_bytes().startswith(b"OggS")
     run([*start, "-vn", "-acodec", "libopus", "plain.opus"])
     assert packets("out.opus") == packets("plain.opus")
+    # Muxer options of another container are ignored, whatever their value.
+    run([*start, "-movflags", "+frag_keyframe", "frag-ignored.opus"])
+    run([*start, "-movflags", "nonsense", "nonsense.opus"])
+    assert packets("frag-ignored.opus") == packets("plain.opus") == packets("nonsense.opus")
+    log = run(["-i", "file:song.m4a", "-vn", "-movflags", "+faststart", "encode.m4a"])
+    assert bench.faststart(root / "encode.m4a") and b"moov" in log
     late = run([*start, "late.opus", "-vn", "-c:a", "libopus", *fast])
     assert b"Trailing option(s)" in late and packets("late.opus") == packets("plain.opus")
+    late_frag = run([*start, "late-frag.opus", "-vn", "-c:a", "libopus", "-movflags", "+frag_keyframe"])
+    assert b"Trailing option(s)" in late_frag and packets("late-frag.opus") == packets("plain.opus")
     default = run(opus, fallback=True, use="best")
     assert b"opus write" in default
     for ext in ("m4a", "mov", "mp4"):
@@ -64,9 +72,29 @@ def check(binary, root):
     run(["-i", "file:song.m4a", "-y", *fast, "file:out.wav", "-loglevel", "error"])
     log = run(["-i", "file:song.m4a", "file:out.wav", "-vn", "-y", *fast, "-loglevel", "error"])
     assert b"Trailing" not in log
+    quiet = run(["-i", "file:song.m4a", "quiet.wav", "-y", "-loglevel", "error"])
+    assert b"Trailing" not in quiet
+
+    # With no FFmpeg at all the supported native routes still handle them.
+    empty = root / "empty"
+    empty.mkdir()
+    bare = {k: v for k, v in os.environ.items() if not k.startswith("SMEAR_") and k != "FFREPORT"}
+    bare.update(PATH=str(empty), SMEAR_SAY="1")
+    for args, made in [
+        (start + ["-vn", "-acodec", "libopus", "-movflags", "+faststart", "file:no-ff.opus"], None),
+        (start + ["-vn", "-acodec", "libopus", "-movflags", "+frag_keyframe", "file:no-ff-frag.opus"], None),
+        (start + ["-vn", "-acodec", "libopus", "-movflags", "nonsense", "file:no-ff-bad.opus"], None),
+        (start + ["file:no-ff-after.m4a", "-vn", "-acodec", "copy"], b"Trailing option(s)"),
+        (start + ["file:no-ff-late.opus", "-vn", "-acodec", "libopus", "-movflags", "+frag_keyframe"], b"Trailing option(s)"),
+        (["-i", "file:song.m4a", "-vn", "-movflags", "+faststart", "file:no-ff.m4a"], None),
+    ]:
+        p = subprocess.run([binary, *args], cwd=root, env=bare, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30)
+        assert p.returncode == 0 and b"done by smear" in p.stderr, (args, p.stderr)
+        if made is not None:
+            assert made in p.stderr, (args, p.stderr)
 
     for rest in [
-        ["-movflags", "+frag_keyframe", "out.opus"],
         ["-vn", "-acodec", "copy", "-movflags", "+frag_keyframe", "out.m4a"],
         ["-movflags:a", "+faststart", "out.opus"],
         [*fast, *fast, "out.opus"],

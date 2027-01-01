@@ -38,6 +38,15 @@ def check(program, root):
     run("ffmpeg", "-i", "talk.wav", "-c:a", "pcm_f32le", "float.wav")
     run("ffmpeg", "-i", "talk.wav", "-c:a", "vorbis", "-strict", "experimental", "talk.ogg")
 
+    # AAC waits for packet validation before announcing the streams.
+    run("ffmpeg", "-i", "talk.wav", "-c:a", "aac", "talk.m4a")
+    args = ["-i", "talk.m4a", "-af", "silencedetect=d=0.1", "-f", "null", "-"]
+    actual = run(program, *args, SMEAR_SAY="1")
+    assert "done by smear" in actual and events(actual), actual
+    for label in ["Input #0,", "Duration:", "Stream mapping:", "Output #0, null"]:
+        assert actual.count(label) == 1 and actual.index(label) < actual.index("silence_start:"), actual
+    assert "silence_start:" not in run(program, "-v", "error", *args)
+
     def compare(source, settings, native):
         args = ["-i", source, "-af", "silencedetect=" + settings, "-f", "null", "-"]
         reference = events(run("ffmpeg", *args))

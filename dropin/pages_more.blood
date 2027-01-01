@@ -548,7 +548,11 @@ pub fn picture_page(from: Line, tags: Vec<(str, str)>, s: Sheet, w: u64, h: u64,
     }
     let none = Looks {}
     let seen = from.seen ?? none
-    let colours = Looks { full: .Some(true), primaries: seen.primaries, transfer: seen.transfer, matrix: if codec == "mjpeg" { seen.matrix } else { 0 }, fields: seen.fields }
+    let rgb_webp = codec == "webp" && form != "bgra" && form != "rgba" && form != "rgb24" && form != "gray"
+    let matrix = if codec == "mjpeg" { seen.matrix }
+        else if rgb_webp { if from.codec.starts_with("mjpeg") || from.codec.starts_with("webp") { 5 } else { seen.matrix } }
+        else { 0 }
+    let colours = Looks { full: if rgb_webp { .Some(false) } else { .Some(true) }, primaries: seen.primaries, transfer: seen.transfer, matrix, fields: seen.fields }
     if gray_jpeg {
         colours.matrix = 5
         if plain { colours.full = .None }

@@ -1,19 +1,65 @@
-/// A single sample-preserving filter on an RGB picture. Unlike 4:2:0 film,
-/// neither sizes nor offsets have to be even. Scaling is a separate route.
+/// Geometry for still pictures. A crop can precede scaling.
 namespace dropin
 
-fn picture_filters(mut part: Part) -> (Filters, Option<Node>) fails { Hand } {
-    let .Some(s) = part.take_for("filter", "v") else { return (Filters {}, .None) }
+fn picture_filters(mut part: Part) -> (Filters, Option<Node>, Option<Tile>) fails { Hand } {
+    let .Some(s) = part.take_for("filter", "v") else { return (Filters {}, .None, .None) }
     if part.take_all("filter").len() != 1 { fail hand("more than one filter option for pictures") }
+    if s.contains(",tile=") { let (f, t) = sheet_filters(s)?; return (f, .None, t) }
     let (name, _) = split_at(s, "=")
-    if name != "crop" && name != "pad" && name != "hflip" && name != "transpose" { return (Filters.read(s)?, .None) }
-    if s.contains(",") || s.contains("'") || s.contains("==") || s.contains(":=") { fail hand("the picture filters '$s'") }
+    if name != "crop" && name != "pad" && name != "hflip" && name != "transpose" { return (Filters.read(s)?, .None, .None) }
+    if s.contains("'") || s.contains("==") || s.contains(":=") { fail hand("the picture filters '$s'") }
     let nodes = read_nodes(s)?
-    (Filters {}, .Some(nodes[0].clone()))
+    if nodes.len() == 2 && name == "crop" && nodes[1].name == "scale" {
+        return (Filters.read(split_at(s, ",").1)?, .Some(nodes[0].clone()), .None)
+    }
+    if nodes.len() != 1 { fail hand("the picture filters '$s'") }
+    (Filters {}, .Some(nodes[0].clone()), .None)
 }
 
-/// Crop defaults to the middle, rounded to the nearest integer (ties to even).
-priv fn middle(n: u64) -> u64 { n / 2 + (if n % 4 == 3 { 1 } else { 0 }) }
+/// Round to nearest, ties to even, then align to the chroma grid.
+priv fn aligned(x: f64, by: u64) -> u64 fails { Hand } {
+    if x < 0.0 { fail hand("a negative crop value") }
+    let i = x.to_u64()
+    let half = i.to_f64() + 0.5
+    let n = if x > half || (x == half && i % 2 == 1) { i + 1 } else { i }
+    n / by * by
+}
+
+fn still_crop(n: Node, s: Sheet) -> Step fails { Hand } {
+    let v = n.values("w|out_w h|out_h x y keep_aspect exact")?
+    if (v[4].clone() ?? "0") != "0" || (v[5].clone() ?? "0") != "0" { fail hand("a crop with a switch") }
+    let by: u64 = if s.grain == .Rgb { 1 } else { 2 }
+    if by == 2 && (s.rare() || s.w % 2 != 0 || s.h % 2 != 0) { fail hand("a crop needs even 8-bit 4:2:0 film") }
+    let (iw, ih) = (s.w.to_f64(), s.h.to_f64())
+    let names: Vec<(str, f64)> = [("iw", iw), ("ih", ih), ("in_w", iw), ("in_h", ih)]
+    // The default offsets use the unrounded expressions, even on 4:2:0.
+    let ow = value_of(v[0].clone() ?? "iw", names)?
+    let oh = value_of(v[1].clone() ?? "ih", names)?
+    let (w, h) = (aligned(ow, by)?, aligned(oh, by)?)
+    if w == 0 || h == 0 || w > s.w || h > s.h { fail hand("a crop of ${w}x$h") }
+    let (dx, dy) = (s.w - w, s.h - h)
+    let x = aligned(if v[2] is .Some(t) { value_of(t, names)? } else { (iw - ow) / 2.0 }, by)?
+    let y = aligned(if v[3] is .Some(t) { value_of(t, names)? } else { (ih - oh) / 2.0 }, by)?
+    if x > dx || y > dy { fail hand("crop reaches over the edge") }
+    Step { deed: .Cut, w, h, x: x.to_i64(), y: y.to_i64() }
+}
+
+/// Copy the displayed rectangle, halving both coordinates for U and V.
+fn crop_planes(s: Sheet, t: Step, src: [u8]) -> Vec<u8> fails { Hand } {
+    if src.len() != s.bytes() { fail hand("the picture has an unexpected size") }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for by in [1u64, 2, 2] {
+        let stride = s.w / by
+        let first = start + t.y.to_u64() / by * stride + t.x.to_u64() / by
+        for row in 0..t.h / by {
+            let at = first + row * stride
+            out.push_bytes(src[at..at + t.w / by])
+        }
+        start += stride * (s.h / by)
+    }
+    out.into_vec()
+}
 
 priv fn border(s: str) -> [u8; 3] fails { Hand } {
     match s.lower() {
@@ -34,19 +80,18 @@ priv fn rgb_step(n: Node, s: Sheet) -> Step fails { Hand } {
         c.add([n.clone()])?
         return c.steps[0]
     }
-    let cut = n.name == "crop"
-    let v = n.values(if cut { "w|out_w h|out_h x y" } else { "w|width h|height x y color" })?
+    if n.name == "crop" { return still_crop(n, s)? }
+    let v = n.values("w|width h|height x y color")?
     let w = whole_of(v[0].clone() ?? "", "the width")?
     let h = whole_of(v[1].clone() ?? "", "the height")?
     if w == 0 || h == 0 || w > 16383 || h > 16383 || w * h > edit.LOGO_PIXELS { fail hand("pictures of ${w}x$h") }
-    let (outer, inner) = if cut { ((s.w, s.h), (w, h)) } else { ((w, h), (s.w, s.h)) }
-    if outer.0 < inner.0 || outer.1 < inner.1 { fail hand("${n.name} to ${w}x$h") }
-    let (dx, dy) = (outer.0 - inner.0, outer.1 - inner.1)
-    let x = if v[2] is .Some(t) { whole_of(t, "the column")? } else if cut { middle(dx) } else { 0 }
-    let y = if v[3] is .Some(t) { whole_of(t, "the row")? } else if cut { middle(dy) } else { 0 }
+    if w < s.w || h < s.h { fail hand("${n.name} to ${w}x$h") }
+    let (dx, dy) = (w - s.w, h - s.h)
+    let x = if v[2] is .Some(t) { whole_of(t, "the column")? } else { 0 }
+    let y = if v[3] is .Some(t) { whole_of(t, "the row")? } else { 0 }
     if x > dx || y > dy { fail hand("${n.name} reaches over the edge") }
-    let fill = if cut { [0u8; 3] } else { border(v[4].clone() ?? "black")? }
-    Step { deed: if cut { .Cut } else { .Frame }, w, h, x: x.to_i64(), y: y.to_i64(), fill }
+    let fill = border(v[4].clone() ?? "black")?
+    Step { deed: .Frame, w, h, x: x.to_i64(), y: y.to_i64(), fill }
 }
 
 fn move_rgb(n: Node, mut s: Sheet, rgb: [u8]) -> Vec<u8> fails { Hand } {

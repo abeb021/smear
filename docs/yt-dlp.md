@@ -32,6 +32,8 @@ SMEAR_SAY=1 smear -i voice.opus -acodec copy voice-copy.opus
 
 The message `smear: done by smear: copied` confirms that smear did the
 copy. The Opus container ignores the `+faststart` flag that yt-dlp adds.
+Smear likewise ignores `-movflags` for outputs that are not MP4, MOV or M4A,
+as FFmpeg does, and keeps honoring `+faststart` for those three.
 
 Smear can copy a whole mono or stereo Opus track from WebM with optional
 VP8, VP9 or AV1 video, or from a single Ogg Opus stream. It keeps the

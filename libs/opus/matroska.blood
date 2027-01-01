@@ -42,14 +42,15 @@ priv fn look_inside(fd: std.os.Fd, mut s: Source, mut l: Link) needs { std.sys.F
     }
 }
 
-pub fn read_matroska(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+pub fn read_matroska(fd: std.os.Fd, track: Option<u64> = .None, first: u64 = 0) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     let f = mkv.File.read(fd, .Storable) catch {
         mp4.Bad { why } => fail Bad { why }
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
     }
-    let n: u64 = 0
-    while n < f.tracks.len() && f.tracks[n].codec != .Opus { n += 1 }
-    if n == f.tracks.len() { fail Bad { why: "no Opus track in this file" } }
+    // A mapped index counts all container streams, including video.
+    let n = track ?? 0
+    if track is .None { while n < f.tracks.len() && f.tracks[n].codec != .Opus { n += 1 } }
+    if n >= f.tracks.len() || f.tracks[n].codec != .Opus { fail Bad { why: "no Opus track in this file" } }
     let k = f.tracks[n]
     if k.closed != "" { fail Bad { why: "the Opus track cannot be read: ${k.closed}" } }
     let head = f.head.view_of()
@@ -60,7 +61,9 @@ pub fn read_matroska(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.s
     // Where the sound is according to the times in the file; only steps forward count.
     let next: Option<i64> = .None
     let tick = std.num.min(f.tick, 1_000_000_000).to_i64()
-    for p in k.packets {
+    if first >= k.packets.len() { fail Bad { why: "no packet at the seek point" } }
+    for i in first..k.packets.len() {
+        let p = k.packets[i]
         let samples: u64 = p.samples.to_u64()
         if samples == 0 || p.size.to_u64() + s.front.len() > MOST_PACKET {
             s.bad += 1

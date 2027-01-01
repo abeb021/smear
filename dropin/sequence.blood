@@ -40,6 +40,14 @@ priv fn sequence_files(pattern: str, start: u64, out: str) -> Vec<str> needs { s
     }
     indices.sort()
     if indices.is_empty() || indices[0] >= start + 5 || indices[indices.len() - 1] - indices[0] + 1 != indices.len() { fail hand("the sequence is missing pictures") }
+    // On a case-insensitive volume a name that failed the byte comparison
+    // above may still open through the pattern. Do not lose either end.
+    let outside: Vec<u64> = [indices[indices.len() - 1] + 1]
+    for i in start..indices[0] { outside.push(i) }
+    for i in outside {
+        let .Some(path) = numbered(pattern, i) else { fail hand("the sequence is not numbered") }
+        if std.sys.Fs.exists(path) ?? true { fail hand("the sequence has other pictures") }
+    }
     let paths: Vec<str> = []
     for i in indices {
         let .Some(path) = numbered(pattern, i) else { fail hand("the sequence is not numbered") }
@@ -50,11 +58,11 @@ priv fn sequence_files(pattern: str, start: u64, out: str) -> Vec<str> needs { s
 }
 
 priv fn feed_sequence(files: Vec<str>, frame: SequenceFrame, p: Plan, tray: Tray, mut pulse: Pulse) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
-    let batch = std.num.clamp(12_000_000 / (p.w * p.h), 1, std.num.min(p.threads, 8))
+    let batch = std.num.clamp(12_000_000 / std.num.max(frame.w * frame.h, p.w * p.h), 1, std.num.min(p.threads, 8))
     let i: u64 = 0
     while i < files.len() {
         let n = std.num.min(batch, files.len() - i)
-        let pictures = std.tasks.for_n_bounded(n, n) { k => try frame.canvas(files[i + k], i + k, p.full) }
+        let pictures = std.tasks.for_n_bounded(n, n) { k => try frame.scaled_canvas(files[i + k], i + k, p.full, tray.chain) }
         for item in move pictures {
             let canvas = item?
             if tray.canvases.send(move canvas) is .Err(_) { fail hand("the encoder ended early") }
@@ -75,8 +83,8 @@ priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str, sound: Option<
         packets.push(mp4.Packet { dts: (i * d).to_i64(), pts: ((x.shown + roll.delay) * d).to_i64(), duration: d, size: x.size, pos: at, key: x.key, entry: 1 })
         at += x.size
     }
-    let entry = mp4.video_entry(roll.mark, roll.setup, p.w, p.h, 1, 1)
-    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: p.w, height: p.h, entries: [move entry] }]
+    let entry = mp4.video_entry(roll.mark, roll.setup, p.w, p.h, p.pixel[0], p.pixel[1])
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: std.num.clamp(p.w * p.pixel[0] / p.pixel[1], 1, 65535), height: p.h, entries: [move entry] }]
     let (fd, input) = open_plain(path)?
     std.sys.Fs.close_quiet(move fd)
     try {
@@ -105,7 +113,9 @@ priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str, sound: Option<
 pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, kind: str) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
     let rate = sequence_rate(mut c)?
     let start = whole_of(c.inputs[0].take("start_number", "") ?? "0", "the first number")?
-    if c.outputs[0].take_for("c", "v") != .Some("libx264") || c.outputs[0].take("pix_fmt", "") != .Some("yuv420p") { fail hand("a sequence needs libx264 with yuv420p") }
+    let encoder = c.outputs[0].take_for("c", "v")
+    if (encoder ?? "libx264") != "libx264" || c.outputs[0].take("pix_fmt", "") != .Some("yuv420p") { fail hand("a sequence needs libx264 with yuv420p") }
+    let filter = c.outputs[0].take_for("filter", "v")
     let r = read_recipe(mut c.outputs[0], "mp4")?
     if r.bitrate is .Some(_) || r.gop is .Some(_) || !r.both_ways || !r.high { fail hand("a sequence with other encoder settings than -crf and -preset") }
     if c.outputs[0].take("movflags", "") is .Some(f) {
@@ -116,13 +126,25 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
     if c.leftover() is .Some(x) { fail hand("$x is not used for picture sequences") }
     ask(s.wish, "$kind sequence to h264")?
     let (steps, speed) = r.plan(s.wish, rate, 0)?
-    if s.wish != .Ours && find_other(s) is .Some(o) { if !has_encoder(o, "libx264") { fail hand("the installed ffmpeg has no libx264") } }
+    if s.wish != .Ours || encoder is .None {
+        if find_other(s) is .Some(o) {
+            if !has_encoder(o, "libx264") { fail hand("the installed ffmpeg has no libx264") }
+        } else if encoder is .None { fail hand("the default MP4 encoder is unknown") }
+    }
     let files = sequence_files(c.inputs[0].name, start, c.outputs[0].name)?
     let jpg = kind == "JPEG"
     let header = first_bytes(files[0], if jpg { 65536 } else { 26 })?
     let frame = SequenceFrame.read(header.view_of(), jpg)?
     let (w, h) = (frame.w, frame.h)
     if w < 16 || h < 16 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 || w * h > 8_388_608 { fail hand("the picture dimensions are out of range") }
+    let chain = Chain.new(w, h, [1, 1])
+    if filter is .Some(text) {
+        let nodes = read_nodes(text)?
+        if nodes.len() != 1 || nodes[0].name != "scale" { fail hand("only scale for picture sequences") }
+        chain.add(nodes)?
+        if chain.w > 8192 || chain.h > 8192 || chain.w % 2 != 0 || chain.h % 2 != 0 || chain.w * chain.h > 8_388_608 ||
+           chain.pixel[0] > 65535 || chain.pixel[1] > 65535 { fail hand("the scaled picture dimensions are out of range") }
+    }
     // Older image2 conversions squeeze JPEG levels to TV range. Newer
     // converters preserve full range. Keep the pixels and the H.264 VUI in sync.
     let convention = if jpg { installed_timing() } else { MuxTime.Legacy }
@@ -138,7 +160,7 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
         let range = if full { "pc" } else { "tv" }
         let output_colours = if jpg { "$range, bt470bg/unknown/unknown, progressive" } else { "progressive" }
         let from = Line { kind: .Video, codec: codec.clone(), looks: "${frame.samples.name()}($colours), $size", mean: source, usual: source, units: source }
-        let to = Line { kind: .Video, codec: "h264", tag: "(avc1 / 0x31637661)", looks: "yuv420p($output_colours), $size", mean: rate, units: Rate { n: movie_ticks(rate).0 } }
+        let to = Line { kind: .Video, codec: "h264", tag: "(avc1 / 0x31637661)", looks: "yuv420p($output_colours), ${chain.w}x${chain.h}", mean: rate, units: Rate { n: movie_ticks(rate).0 } }
         let input = Page { format: "image2", name: c.inputs[0].name.clone(), long: long_text(.Some(us), .Some(0), .None), lines: [move from] }
         let output = Page { format: "mp4", name: c.outputs[0].name.clone(), lines: [move to] }
         let speech = Speech { inputs: [move input], output: move output, map: [turned_line(0, 0, codec, "h264")] }
@@ -147,7 +169,7 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
     }
     // The setting for films, a little higher to keep the size close to libx264 on RGB sequences.
     let quality = std.num.min(steps + 0.3, 51.0)
-    let p = Plan { ink: .H264, w, h, rate, quality, speed, pixel: [1, 1], threads: std.tasks.Tasks.width() }
+    let p = Plan { ink: .H264, w: chain.w, h: chain.h, rate, quality, speed, pixel: chain.pixel, threads: std.tasks.Tasks.width() }
     if jpg {
         p.codes = [2, 2, 5]
         p.full = full
@@ -155,7 +177,7 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
     }
     let path = "$place.film"
     if (try std.sys.Fs.stat(path)) is .Ok(_) { fail hand("the work file already exists") }
-    let tray = Tray.new(Chain.new(w, h, [1, 1]))
+    let tray = Tray.new(move chain)
     defer std.sys.Fs.remove(path) ?? ()
     let (sent, made, sung) = scope {
         let encoder = fork { try p.run(tray, path) }

@@ -1,0 +1,233 @@
+/// What a phone writes beside the streams of an MP4 film: the version of its system, the rate that was asked for, and where the film was taken.
+///
+/// Android keeps names and values of its own in a box `meta` of the movie, with a list of names (`keys`) and one of values (`ilst`) that count in it (QuickTime File Format, "Metadata atoms and
+/// types"). Unlike the box of ISO/IEC 14496-12 it has no version in front. The place is an atom of user data, `\u{A9}xyz`.
+///
+/// What a copy keeps of them was found by trying ffmpeg 6.1.1 on the films of `tools/android_media.py`: the place comes along and the names do not, `-movflags use_metadata_tags` keeps all of them,
+/// and `-map_metadata -1` nothing.
+namespace dropin
+
+/// A name that is read here has one of these words in it. What other systems and makers write is left to ffmpeg. This is the place to add one: put its word here, let its kind of file through in
+/// [[camera_of]], and compare films of that kind with ffmpeg, as `tools/lists/android.txt` does.
+priv const SYSTEMS: [str; 1] = [".android."]
+
+priv const PLACE: [u8; 4] = [0xA9, 'x', 'y', 'z']
+priv const FORM: str = "+00.0000+000.0000/"
+
+/// The metadata of a camera.
+struct Camera {
+    /// The atom with the place, or nothing.
+    place: Vec<u8> = []
+    /// All texts under the names that ffmpeg shows, in the order of the file.
+    said: Vec<(str, str)> = []
+}
+
+/// What a camera wrote into a movie, when all metadata of the movie are of the kinds that are known here.
+fn camera_of(m: mp4.Movie) -> Option<Camera> {
+    // Films of QuickTime have rules of their own, and so has Dolby Vision, whose settings ffmpeg does not copy.
+    if m.moov.len == 0 || m.brand == mp4.QUICKTIME || m.brand == 0 || has_dolby(m) { return .None }
+    let c = Camera {}
+    let d = m.head.view_of()
+    try {
+        let (users, lists): (u64, u64) = (0, 0)
+        let at = m.moov.at
+        while mp4.next_atom(d, mut at, m.moov.at + m.moov.len)? is .Some(x) {
+            if x.kind == mp4.tag("udta") {
+                users += 1
+                c.add_place(d, x.body)?
+            } else if x.kind == mp4.tag("meta") {
+                lists += 1
+                c.add_notes(d, x.body)?
+            }
+        }
+        if users > 1 || lists > 1 || c.said.is_empty() { .None } else { .Some(move c) }
+    } catch { _ => .None }
+}
+
+priv fn has_dolby(m: mp4.Movie) -> bool {
+    for t in m.tracks {
+        let b = m.head.view_range(t.entries.at, t.entries.at + t.entries.len)
+        for x in ["dvcC", "dvvC"] { if t.handler == mp4.VIDEO && std.bytes.find(b, 0, b.len(), x) < b.len() { return true } }
+    }
+    false
+}
+
+/// A text that comes out the same in every kind of file.
+priv fn plain_text(b: [u8]) -> str fails { Hand } {
+    if b.is_empty() || b.len() > LONGEST_TEXT { fail hand("an empty or a very long text") }
+    for x in b { if x < 32 { fail hand("a text with odd letters") } }
+    std.text.from_utf8_slice(b) catch { _ => fail hand("a text that is not UTF-8") }
+}
+
+/// User data that hold nothing but one place: a length, a language and a text (ISO 6709). Android names English, the packed letters 0x15C7, and writes north and east as in [[FORM]]. ffmpeg changes
+/// the text of other forms, such as one with a height.
+priv fn Camera.add_place(mut c: Camera, d: [u8], user: mp4.Span) fails { Hand, mp4.Bad } {
+    let at = user.at
+    while mp4.next_atom(d, mut at, user.at + user.len)? is .Some(x) {
+        if x.kind == mp4.tag("free") || x.kind == mp4.tag("skip") { continue }
+        let b = d[x.body.at..x.body.at + x.body.len]
+        if !std.bytes.eq(d[x.body.at - 4..x.body.at], PLACE) || !c.place.is_empty() { fail hand("user data of another kind") }
+        // More than one language would be one text behind the other.
+        if b.len() < 4 || std.bytes.load_u16_be(b, 0).to_u64() + 4 != b.len() || std.bytes.load_u16_be(b, 2) != 0x15C7 { fail hand("a place of another form") }
+        let text = plain_text(b[4..])?
+        if text.len() != FORM.len() { fail hand("a place of another form") }
+        for i in 0..FORM.len() {
+            let (x, want) = (text.byte(i), FORM.byte(i))
+            if !(if want == '0' { x >= '0' && x <= '9' } else if want == '+' { x == '+' || x == '-' } else { x == want }) { fail hand("a place of another form") }
+        }
+        // ffmpeg shows it once more with the language behind the name.
+        for name in ["location", "location-eng"] { c.said.push((name.clone(), text.clone())) }
+        c.place = d[x.body.at - 8..x.body.at + x.body.len].to_vec()
+    }
+}
+
+/// The names and values of a box `meta`.
+priv fn Camera.add_notes(mut c: Camera, d: [u8], meta: mp4.Span) fails { Hand, mp4.Bad } {
+    if meta.len < 8 || !std.bytes.eq(d[meta.at + 4..meta.at + 8], "hdlr") { fail hand("a list of another form") }
+    let names: Vec<str> = []
+    let at = meta.at
+    while mp4.next_atom(d, mut at, meta.at + meta.len)? is .Some(x) {
+        let end = x.body.at + x.body.len
+        match mp4.tag_text(x.kind) {
+            "hdlr" => if x.body.len < 12 || !std.bytes.eq(d[x.body.at + 8..x.body.at + 12], "mdta") { fail hand("a list of another form") }
+            "keys" => {
+                if !names.is_empty() { fail hand("two lists of names") }
+                let y = x.body.at + 8
+                while mp4.next_atom(d, mut y, end)? is .Some(k) {
+                    if k.kind != mp4.tag("mdta") { fail hand("names of another kind") }
+                    names.push(plain_text(d[k.body.at..k.body.at + k.body.len])?)
+                }
+                if mp4.get32(d, x.body, 4)? != names.len() { fail hand("a damaged list of names") }
+            }
+            "ilst" => {
+                let y = x.body.at
+                while mp4.next_atom(d, mut y, end)? is .Some(item) {
+                    let n = item.kind.to_u64()
+                    if n == 0 || n > names.len() { fail hand("a value without a name") }
+                    let z = item.body.at
+                    let .Some(v) = mp4.next_atom(d, mut z, item.body.at + item.body.len)? else { fail hand("a name without a value") }
+                    if v.kind != mp4.tag("data") || v.body.len < 8 || z != item.body.at + item.body.len { fail hand("a value of another form") }
+                    c.add_note(names[n - 1], mp4.get32(d, v.body, 0)?, d[v.body.at + 8..v.body.at + v.body.len])?
+                }
+            }
+            _ => fail hand("a list of another form")
+        }
+    }
+}
+
+/// `form` is the number of a well-known type: 1 is a text, 23 a number in floating point.
+priv fn Camera.add_note(mut c: Camera, key: str, form: u64, b: [u8]) fails { Hand } {
+    let known = false
+    for x in SYSTEMS { if key.contains(x) { known = true } }
+    if !known { fail hand("a name of another system") }
+    for (name, _) in c.said { if name == key { fail hand("two values of one name") } }
+    if form == 23 && b.len() == 4 {
+        let x = std.f32.from_bits(std.bytes.load_u32_be(b, 0)).to_f64()
+        // Larger ones and those that are no number do not come from a camera.
+        if !(x > -1e9 && x < 1e9) { fail hand("an odd number") }
+        c.said.push((key.clone(), probe.six(x)))
+        return
+    }
+    if form != 1 { fail hand("a value of a rare type") }
+    c.said.push((key.clone(), plain_text(b)?))
+}
+
+/// User data with every name that ffmpeg shows, in the form with a list of names, and the place beside them. ffmpeg counts the kinds of file that the input names among them.
+priv fn Camera.for_all(c: Camera, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Hand } {
+    let d = front_of(path, 256)?.view_of().to_vec()
+    let n = if d.len() < 16 { 0 } else { std.bytes.load_u32_be(d, 0).to_u64() }
+    if n > d.len() || n < 16 || !std.bytes.eq(d[4..8], b"ftyp") { fail hand("the input does not say of which kind it is") }
+    let all: Vec<(str, str)> = [("major_brand", std.text.from_utf8_lossy(d[8..12])), ("minor_version", "${std.bytes.load_u32_be(d, 12)}"), ("compatible_brands", std.text.from_utf8_lossy(d[16..n]))]
+    all.append_cloned(c.said)
+    let (keys, list) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    keys.push_u32_be(0)
+    keys.push_u32_be(all.len().to_u32())
+    for i in 0..all.len() {
+        keys.push_bytes(mp4.boxed("mdta", all[i].0))
+        let data = std.bytes.Bytes.new()
+        data.push_u64_be(0x1_0000_0000)
+        data.push_str(all[i].1)
+        let inner = mp4.boxed("data", data)
+        list.push_u32_be((inner.len() + 8).to_u32())
+        list.push_u32_be((i + 1).to_u32())
+        list.push_bytes(inner)
+    }
+    let meta = std.bytes.Bytes.new()
+    meta.push_u32_be(0)
+    meta.push_bytes(mp4.boxed("hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00mdta\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+    meta.push_bytes(mp4.boxed("keys", keys))
+    meta.push_bytes(mp4.boxed("ilst", list))
+    let out = std.bytes.Bytes.from_vec(mp4.boxed("meta", meta))
+    out.push_bytes(c.place)
+    out.into_vec()
+}
+
+/// What becomes of the metadata, as -map_metadata and -movflags tell it.
+@derive(Copy)
+struct Carry {
+    /// Nothing comes along, not even the names of the tracks: -map_metadata -1.
+    none: bool = false
+    /// Every name comes along, also those that MP4 has no place for: -movflags use_metadata_tags.
+    every: bool = false
+    faststart: bool = false
+}
+
+fn Carry.take(mut out: Part) -> Carry fails { Hand } {
+    let c = Carry {}
+    if out.take("movflags", "") is .Some(f) {
+        for x in (if f.starts_with("+") { f[1..].clone() } else { f.clone() }).split("+") {
+            match x {
+                "faststart" => c.faststart = true
+                "use_metadata_tags" => c.every = true
+                _ => fail hand("-movflags $f")
+            }
+        }
+    }
+    if out.take("map_metadata", "") is .Some(x) { if x == "-1" { c.none = true } else { fail hand("-map_metadata $x") } }
+    c
+}
+
+/// For jobs that know only -movflags faststart.
+fn Carry.is_plain(c: Carry) fails { Hand } { if c.none || c.every { fail hand("the metadata are asked for in a way that this job does not know") } }
+
+/// Puts the metadata of a movie into the form that the new file has. What is not from a camera goes through [[check_user_data]].
+fn carry_over(mut m: mp4.Movie, camera: Option<Camera>, carry: Carry, format: str, path: str) needs { std.sys.Fs } fails { Hand } {
+    if camera is .None { check_user_data(mut m, format)? }
+    if carry.none {
+        forget(mut m, format)
+        return
+    }
+    if carry.every && (camera is .None || format == "ipod") { fail hand("-movflags use_metadata_tags for this input") }
+    let .Some(c) = camera else { return }
+    let new = if carry.every { c.for_all(path)? } else { c.place.clone() }
+    m.user = mp4.Span { at: m.head.len(), len: new.len() }
+    m.head.push_bytes(new)
+}
+
+/// Takes away everything that the input tells beside its streams: titles, the languages and names of the tracks, and the name of the program that made the pictures.
+priv fn forget(mut m: mp4.Movie, format: str) {
+    m.user = mp4.Span {}
+    let mov = format == "mov"
+    for t in mut m.tracks {
+        t.language = if mov { 0x7FFF } else { 0x55C4 }
+        if t.handler != mp4.VIDEO && t.handler != mp4.AUDIO { continue }
+        let name = if t.handler == mp4.VIDEO { "VideoHandler" } else { "SoundHandler" }
+        let h = std.bytes.Bytes.new()
+        h.push_u32_be(0)
+        // QuickTime writes the length of a name in front of it, ISO files a zero behind it.
+        if mov { h.push_str("mhlr") } else { h.push_u32_be(0) }
+        h.push_str(if t.handler == mp4.VIDEO { "vide" } else { "soun" })
+        h.push_bytes([0u8; 12])
+        if mov { h.push_byte(name.len().to_u8()) }
+        h.push_str(name)
+        if !mov { h.push_byte(0) }
+        t.handler_box = mp4.Span { at: m.head.len(), len: h.len() }
+        m.head.push_bytes(h.view_of())
+        if t.handler != mp4.VIDEO || t.entries.len < 16 + 74 { continue }
+        // One sample entry, in which 32 bytes hold a name: ISO/IEC 14496-12, 12.1.3.
+        let e = m.head.view_range(t.entries.at, t.entries.at + t.entries.len).to_vec()
+        for i in 16 + 42..16 + 74 { e[i] = 0 }
+        t.entries = mp4.Span { at: m.head.len(), len: e.len() }
+        m.head.push_bytes(e)
+    }
+}

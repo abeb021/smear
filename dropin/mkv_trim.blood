@@ -26,11 +26,13 @@ fn lane_of_take(m: mp4.Movie, take: mp4.Take, seek_shift: u64) -> Lane fails { H
     if scale == 0 { fail hand("a track of the input has no time scale") }
     let first_dts = take.packets[0].dts
     let packets: Vec<mp4.Packet> = Vec.with_capacity(take.packets.len())
+    let mixed = false
     for k in 0..take.packets.len() {
         let p = take.packets[k]
         let q = p
         q.dts -= first_dts
         q.pts -= first_dts
+        if kind == .Video && q.pts != q.dts { mixed = true }
         if k + 1 < take.packets.len() {
             let next = take.packets[k + 1]
             let d = next.dts - p.dts
@@ -94,6 +96,7 @@ fn lane_of_take(m: mp4.Movie, take: mp4.Take, seek_shift: u64) -> Lane fails { H
         clock: clock_lane,
         rest,
         more,
+        mixed,
         seek_shift,
         after_key: kind == .Audio,
     }

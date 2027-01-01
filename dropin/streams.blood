@@ -17,11 +17,11 @@ pub struct Kept {
 
 /// A new folder for files that are only needed for a while, which nobody else can enter.
 pub fn hidden_folder(what: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Hand } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let base = std.sys.Env.var("TMPDIR") ?? (if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? "." } else { "/tmp" })
     // The call fails when there is something of that name already, also a link.
     let path = "${if base == "" { "/tmp" } else { base }}/smear-$what-${std.os.current_pid()}-${std.perf.now_ns()}"
     let b: [u8] = path
-    for x in b { if x == '\'' { fail hand("the folder $base has a quote in its name") } }
+    for x in b { if x == '\'' && !(std.os.target() is .Windows) { fail hand("the folder $base has a quote in its name") } }
     std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail hand("there is no room for files in $base") }
     path.clone()
 }
@@ -76,7 +76,7 @@ pub fn Kept.put_back(k: Kept) needs { std.sys.Fs, std.sys.Process, dropin.system
         k.forget()
         return
     }
-    dropin.system.feed_stdin("cat -- '${k.folder}/in' -; rm -rf -- '${k.folder}'")
+    dropin.system.feed_stdin(k.folder)
 }
 
 /// Writes a finished file to standard output. Gives the number of the error that stopped it, or zero.
@@ -87,7 +87,7 @@ pub fn pour_out(path: str) -> i32 needs { std.sys.Fs, dropin.system.Kernel } fai
     while at < input.size {
         let b = piece(fd, at, std.num.min(input.size - at, 1_048_576))?
         if b.is_empty() { break }
-        let code = dropin.system.write_all(1, b.view_of())
+        let code = dropin.system.write_out(b.view_of())
         if code != 0 { return code }
         at += b.len()
     }

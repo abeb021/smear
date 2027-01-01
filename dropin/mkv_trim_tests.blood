@@ -60,6 +60,13 @@ test "Matroska trimming keeps packets before an output end and still numbers edi
     assert f.takes[0].edits.len() == 1 && f.takes[0].edits[0].length > 0
 }
 
+test "Matroska trimming leaves uneven reordered pictures to ffmpeg" {
+    let (takes, timescale) = trim_takes(true)
+    takes[0].packets[5].dts += 30
+    let f = mkv.New { movie: trim_film(), takes, timescale, held: [], notes: [] }
+    assert (try trim_matroska_new(mut f, Span { long: .Some(500_000) })) is .Err(_)
+}
+
 priv fn new_take_count(n: mkv.New) -> (u64, u64) {
     (n.takes[0].packets.len(), n.takes[1].packets.len())
 }

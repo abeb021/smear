@@ -11,6 +11,8 @@ pub enum Scope { Clip, Frame }
 pub struct Options {
     w: u64,
     h: u64,
+    /// GIF89a pixel aspect byte, zero when unspecified.
+    aspect: u8 = 0,
     /// Frames per second as a fraction.
     rate: u64,
     per: u64,
@@ -294,7 +296,7 @@ priv fn make_with(o: Options, source: Source, out: std.os.Fd, mut spill: Option<
     p.out.push_u16_le(o.h.to_u16())
     if o.scope == .Frame {
         let none = Table { packed: [], lut: [], n: 0, error: 0.0, exact: [] }
-        p.out.push_bytes([0x70, 0, 0])
+        p.out.push_bytes([0x70, 0, o.aspect])
         push_loops(mut p.out, o.loops)
         match source {
             .File { map } => draw_all(o, none, map.view_of(), group, mut p, out)?
@@ -353,7 +355,7 @@ priv fn make_with(o: Options, source: Source, out: std.os.Fd, mut spill: Option<
         p.rep.colours = table.n
         p.rep.table_ns = std.perf.now_ns() - t0 - p.rep.read_ns
         p.out.push(0xF0 | (index_bits(table.n) - 1).to_u8())
-        p.out.push_bytes([0, 0])
+        p.out.push_bytes([0, o.aspect])
         push_table(mut p.out, table)
         push_loops(mut p.out, o.loops)
         // Second pass: draw.

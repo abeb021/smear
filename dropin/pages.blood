@@ -239,7 +239,7 @@ pub fn looks_of_track(m: mp4.Movie, i: u64, first: [u8]) -> (Looks, Option<(u64,
 }
 
 /// The line about a track of a movie. `first` are the first bytes of its first packet.
-priv fn line_of_track(m: mp4.Movie, i: u64, first: [u8], fragments: Option<Fragments>, to_webm: bool, copying: bool) -> Line fails { mp4.Bad, Hand } {
+priv fn line_of_track(m: mp4.Movie, i: u64, first: [u8], fragments: Option<Fragments>, to_webm: bool, copying: bool, uneven: bool) -> Line fails { mp4.Bad, Hand } {
     let t = m.tracks[i]
     let d = m.head.view_of()
     let entries = mp4.sample_entries(m, i)?
@@ -315,7 +315,8 @@ priv fn line_of_track(m: mp4.Movie, i: u64, first: [u8], fragments: Option<Fragm
         l.codec = "${t.codec} (${k.profile})"
         // There are at most mp4.MOST packets, far below 2^32.
         l.mean = fraction(mp4.count(m, i) * t.timescale, long)
-        l.usual = usual_rate(steps, t.timescale)?
+        let steady: Option<Rate> = if uneven && steps.len() > 2 { steady_rate(steps, t.timescale) } else { .None }
+        l.usual = if steady is .Some(r) { r } else { usual_rate(steps, t.timescale)? }
         l.units = Rate { n: t.timescale }
         l.side = turn_of(m, t)?
         dress(mut l, move k, pixel)?
@@ -374,20 +375,21 @@ fn front_of(name: str, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { H
 }
 
 /// An MP4 or MOV file, as [[open_movie]] gives it.
-/// Of a file in fragments only [[fragmented_track]] knows the tables; `to_webm` says that the output is WebM.
-pub fn page_of_movie(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragments> = .None, to_webm: bool = false) -> Page needs { std.sys.Fs } fails { Hand } {
-    let p = page_with(name, m, size, fragments, to_webm, true)?
+/// Of a file in fragments only [[fragmented_track]] knows the tables; `to_webm` says that the output is WebM. `uneven` lets pictures come at the times of a camera, when those point to one rate.
+pub fn page_of_movie(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragments> = .None, to_webm: bool = false, camera: Option<Camera> = .None, uneven: bool = false) -> Page needs { std.sys.Fs } fails { Hand } {
+    let p = page_with(name, m, size, fragments, to_webm, true, camera, uneven)?
     // Only who decodes a picture learns the order of its fields.
     for l in p.lines { if l.seen is .Some(k) { if k.fields { fail hand("the pictures may be made of fields") } } }
     p
 }
 
 /// The same for a job that decodes the pictures. What such a page says about fields holds [[ORDER]] in place of their order.
-pub fn page_of_film(name: str, m: mp4.Movie, size: u64) -> Page needs { std.sys.Fs } fails { Hand } { page_with(name, m, size, .None, false, false)? }
+pub fn page_of_film(name: str, m: mp4.Movie, size: u64) -> Page needs { std.sys.Fs } fails { Hand } { page_with(name, m, size, .None, false, false, .None, false)? }
 
-priv fn page_with(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragments>, to_webm: bool, copying: bool) -> Page needs { std.sys.Fs } fails { Hand } {
+priv fn page_with(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragments>, to_webm: bool, copying: bool, camera: Option<Camera>, uneven: bool) -> Page needs { std.sys.Fs } fails { Hand } {
     let p = Page { format: "mov,mp4,m4a,3gp,3g2,mj2", name: name.clone() }
     let tags = tags_of_movie(m)
+    if camera is .Some(c) { tags = Tags { said: c.said.clone() } }
     if tags.odd != "" || tags.cover { fail hand("the input has ${if tags.cover { "a cover" } else { tags.odd }}") }
     let used: Vec<u64> = []
     for i in 0..m.tracks.len() {
@@ -435,7 +437,7 @@ priv fn page_with(name: str, m: mp4.Movie, size: u64, fragments: Option<Fragment
         }
         for i in used {
             let t = m.tracks[i]
-            let l = line_of_track(m, i, if t.codec == "vp9" { piece(file, begins[i].1, 64)?.view_of().to_vec() } else { Vec<u8>.new() }, fragments, to_webm, copying)?
+            let l = line_of_track(m, i, if t.codec == "vp9" { piece(file, begins[i].1, 64)?.view_of().to_vec() } else { Vec<u8>.new() }, fragments, to_webm, copying, uneven)?
             if l.kind == .Audio && l.codec.starts_with("aac") {
                 let (seconds, bytes): (f64, u64) = (0.0, 0)
                 for (a, b) in begins {
@@ -517,11 +519,12 @@ pub fn copied_page(inputs: Vec<Page>, picks: Vec<Stream>, format: str, name: str
 }
 
 /// Tells about a job that only copies, and returns how many bytes the settings for decoders have. `front` and `late` are messages in front of the inputs and of the output.
-pub fn say_copy(p: Pulse, move inputs: Vec<Page>, picks: Vec<Stream>, format: str, name: str, units: Option<Rate>, front: str, late: str, texts: Vec<Option<str>> = []) -> u64 needs { std.sys.Stdio } {
+pub fn say_copy(p: Pulse, move inputs: Vec<Page>, picks: Vec<Stream>, format: str, name: str, units: Option<Rate>, front: str, late: str, texts: Vec<Option<str>> = [], stripped: bool = false) -> u64 needs { std.sys.Stdio } {
     if !p.m.info || inputs.is_empty() { return 0 }
     let heads: u64 = 0
     for x in picks { heads += inputs[x.input].lines[x.number].settings }
     let (output, map) = copied_page(inputs, picks, format, name, units, texts)
+    if stripped { output.strip() }
     let remarks = late.clone()
     if format == "mp4" || format == "mov" || format == "ipod" { for i in 0..picks.len() { if inputs[picks[i].input].lines[picks[i].number].short { remarks.push("[$format @ 0x0] track $i: codec frame size is not set\n") } } }
     Speech { inputs: move inputs, output: move output, map: move map, copied: true, front: front.clone(), late: move remarks }.say(p.m)

@@ -43,7 +43,7 @@ priv fn names() -> Vec<(Name, str, str, str, str)> { [
 ] }
 
 /// Longer texts are left to ffmpeg.
-priv const LONGEST_TEXT: u64 = 4000
+const LONGEST_TEXT: u64 = 4000
 
 fn Tags.add(mut t: Tags, name: Name, text: str) {
     if text == "" { return }

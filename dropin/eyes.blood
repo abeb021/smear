@@ -79,7 +79,7 @@ pub fn Eyes.of(c: Coded, m: mp4.Movie, track: u64, part: mp4.Part, threads: u64,
     // Behind it comes a pause, so that the last picture is not taken for open.
     own.tracks[track].edits = [mp4.Edit { length: (part.to - part.from).to_u64(), start: part.from, rate: 0x10000 }, mp4.Edit { length: 1, start: -1, rate: 0x10000 }]
     match c {
-        .Hevc => .B(hevc.Video.new(hevc.Units.of(move own, false) catch { hevc.Bad { why } => fail hand(why) }, hevc.Options { threads }))
+        .Hevc => .B(hevc.Video.new(hevc.Units.of_track(move own, track, false) catch { hevc.Bad { why } => fail hand(why) }, hevc.Options { threads }))
         .Vp9 => .C(vp9.Video.new(vp9.Packets.of_movie(own) catch { vp9.Bad { why } => fail hand(why) }, vp9.Options { threads }))
         _ => .D(av1.Video.new(av1.Units.of(move own) catch { av1.Bad { why } => fail hand(why) }, av1.Options { threads }))
     }

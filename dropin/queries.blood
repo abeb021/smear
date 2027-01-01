@@ -1,0 +1,45 @@
+/// Answers to ffmpeg's informational queries that need no media or installed ffmpeg.
+namespace dropin
+
+/// The bitstream filters that smear itself applies. `aac_adtstoasc` is applied
+/// when ADTS AAC is copied into MP4/M4A; `setts` is not implemented, so it is
+/// deliberately absent and yt-dlp will not ask for it.
+pub const BSFS_LIST: str = "Bitstream filters:\naac_adtstoasc\n"
+
+/// What `-version` writes to standard output.
+pub fn version_query() -> str { banner() }
+
+/// What `-bsfs` writes to standard output.
+pub fn bsfs_query() -> str { BSFS_LIST }
+
+/// Whether the command line is exactly one of the informational queries.
+pub fn is_query(args: Vec<std.bytes.Bytes>) -> bool {
+    if args.len() != 1 { return false }
+    let word = args[0].view_of()
+    std.bytes.eq(word, b"-version") || std.bytes.eq(word, b"-bsfs")
+}
+
+/// Whether a query should be answered by smear itself instead of being handed
+/// to ffmpeg. With ffmpeg present (or named through SMEAR_FFMPEG, or explicitly
+/// requested with SMEAR_USE=ffmpeg) the existing handoff is kept unchanged.
+pub fn answers_locally(s: Setting, has_ffmpeg: bool) -> bool {
+    s.wish != .Theirs && s.named == "" && !has_ffmpeg
+}
+
+/// Answers a bare `-version` or `-bsfs` query. Returns true when it was one.
+/// Like ffmpeg, the banner of `-bsfs` goes to standard error and the filter list
+/// to standard output, while `-version` writes its banner to standard output.
+pub fn answer_query(args: Vec<std.bytes.Bytes>) -> bool needs { std.sys.Stdio } {
+    if args.len() != 1 { return false }
+    let word = args[0].view_of()
+    if std.bytes.eq(word, b"-version") {
+        std.sys.Stdio.write_out(version_query()) ?? ()
+        return true
+    }
+    if std.bytes.eq(word, b"-bsfs") {
+        std.sys.Stdio.write_err_bytes(version_query()) ?? ()
+        std.sys.Stdio.write_out(bsfs_query()) ?? ()
+        return true
+    }
+    false
+}
