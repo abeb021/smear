@@ -35,7 +35,7 @@ pub fn Door.put(o: Door, front: str, first: u64, count: u64, d: [u8]) -> i32 nee
 
 priv fn Door.write(o: Door, d: [u8]) -> i32 needs { dropin.system.Kernel } {
     dropin.system.count_up(o.count, 0, d.len())
-    let code = dropin.system.write_all(1, d)
+    let code = dropin.system.write_out(d)
     if code == 0 { dropin.system.count_up(o.count, 8, d.len()) }
     code
 }
@@ -70,15 +70,14 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     let usual = if framed { "wrapped_avframe" } else { "rawvideo" }
     if c.outputs[0].take_for("c", "v") is .Some(x) { if x != usual { fail hand("the codec $x for raw pictures") } }
     for k in ["an", "sn", "dn"] { let _ = c.outputs[0].take(k, "") }
-    let maps = c.outputs[0].take_all("map")
-    if maps.len() > 1 || (maps.len() == 1 && maps[0] != "0:v" && maps[0] != "0:v:0") { fail hand("-map ${maps[0]} for pictures") }
+    let video = picture_map(c.outputs[0].take_all("map"), !framed && kind == .Movie)?
     let most: Option<u64> = if c.outputs[0].take_for("frames", "v") is .Some(n) { .Some(whole_of(n, "the number of pictures")?) } else { .None }
     if most == .Some(0) { fail hand("no picture is wanted") }
     let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
     let asked = c.outputs[0].take("pix_fmt", "")
     let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
     if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
-    let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: "raw", most, other: Pixels.named(asked ?? "") is .Some(_) }))?
+    let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: "raw", most, other: Pixels.named(asked ?? "") is .Some(_) }), video)?
     if c.leftover() is .Some(z) { fail hand("$z is not used for raw pictures here") }
     what = "film to $usual"
     let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
@@ -136,7 +135,7 @@ pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         let (folder, _) = split_path(place)
         let count = std.sys.Fs.open("${folder}count", .ReadWriteCreateTrunc) catch { _ => fail hand("there is no room to count what goes out") }
         defer std.sys.Fs.close_quiet(move count)
-        n = film.make(input, wanted, to, folder, front, .Some(Door { count: count.borrow().raw_fd() }), mut pulse)?
+        n = film.make(input, wanted, to, folder, front, .Some(Door { count: dropin.system.number_of(count) }), mut pulse)?
     } else {
         std.sys.Fs.write(place, []) catch { _ => fail hand("the output cannot be written") }
         n = film.make(input, wanted, to, place, front, .None, mut pulse)?

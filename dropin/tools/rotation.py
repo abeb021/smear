@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check rotated MP4 stills against FFmpeg 6+ with libx264 and libx265. Run rotation.py SMEAR."""
+"""Check rotated MP4 stills and films against FFmpeg 6+ with libx264 and libx265. Run rotation.py SMEAR."""
 import json
 import math
 import os
@@ -77,7 +77,7 @@ def check(tool, root):
 
     # Let Smear recognise the reference release without letting it run the reference.
     version = run("ffmpeg", "-version").split()[2]
-    fake.write_bytes(trap + b"# FFmpeg version " + version + b"\0\n")
+    fake.write_bytes(trap + b"# --enable-libx264 --enable-libx265\n# FFmpeg version " + version + b"\0\n")
     fake.chmod(0o755)
 
     run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2",
@@ -86,6 +86,38 @@ def check(tool, root):
     for angle in (90, 180, 270):
         rotate(angle)
         compare(f"r{angle}.mp4", (640, 360) if angle == 180 else (360, 640), info=angle == 90)
+    # Encoding consumes the display matrix. The scaler sees the turned
+    # dimensions and pixel aspect, including non-square pixels on MOV.
+    run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1",
+        "-f", "lavfi", "-i", "sine=d=1:r=48000", "-vf", "setsar=4/3",
+        "-c:v", "libx264", "-c:a", "aac", "wide.mov")
+    rotate(90, "wide.mov", "phone.mov")
+    for source in ("r90.mp4", "r180.mp4", "r270.mp4", "phone.mov"):
+        for suffix, options in (("gif", ["-vf", "fps=10,scale=160:-1"]),
+                                ("mp4", ["-vf", "fps=10,scale=-2:240", "-c:v", "libx264"])):
+            ours, ref = "out." + suffix, "ref." + suffix
+            args = ["-v", "error", "-i", source, *options]
+            if source == "phone.mov" and suffix == "mp4":
+                args.extend(["-c:a", "copy"])
+            smear(*args, ours)
+            run("ffmpeg", *args, ref)
+            probe = ["ffprobe", "-v", "error", "-of", "json", "-select_streams", "v",
+                     "-show_entries", "stream=width,height,sample_aspect_ratio,nb_frames,r_frame_rate:stream_side_data=rotation"]
+            video, = json.loads(run(*probe, ours))["streams"]
+            assert video == json.loads(run(*probe, ref))["streams"][0], (args, video)
+            assert not video.get("side_data_list")
+            def thumbnail(name):
+                return run("ffmpeg", "-v", "error", "-i", name, "-frames:v", "1",
+                           "-vf", "scale=32:32", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+            a, b = thumbnail(ours), thumbnail(ref)
+            assert sum(abs(x - y) for x, y in zip(a, b)) < 10 * len(a), args
+            if source == "phone.mov" and suffix == "mp4":
+                def sound(name):
+                    return run("ffmpeg", "-v", "error", "-i", name, "-map", "0:a", "-c", "copy", "-f", "adts", "-")
+                assert sound(ours) == sound(source)
+            (root / ours).unlink()
+            (root / ref).unlink()
+
     compare("r90.mp4", (180, 320), "-vf", "scale=iw/2:ih/2", minimum=35)
     compare("r90.mp4", (200, 160), "-vf", "scale=200:160", minimum=40)
     compare("r90.mp4", (201, 157), "-vf", "scale=201:157", minimum=40)
@@ -163,8 +195,10 @@ def check(tool, root):
     refuse("-noautorotate", "-i", "r90.mp4", "-frames:v", "1", "original.png")
     refuse("-i", "r90.mp4", "-frames:v", "1", "-vf", "transpose=clock", "other.png")
     refuse("-i", "r90.mp4", "-frames:v", "1", "-f", "rawvideo", "-")
-    refuse("-i", "r180.mp4", "-t", "1", "other.gif")
-    refuse("-i", "r270.mp4", "-c:v", "libx264", "other.mp4")
+    patch(track + 40 + 4, 65536)
+    refuse("-i", "edited.mp4", "other.gif")
+    refuse("-i", "edited.mp4", "-c:v", "libx264", "other.mp4")
+    refuse("-i", "r270.mp4", "-c:v", "libx265", "other.mp4")
     refuse("-i", "r90.mp4", "-c:v", "prores_ks", "-profile:v", "3", "other.mov")
 
 

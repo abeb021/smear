@@ -372,6 +372,23 @@ pub fn setup_of(f: Form) -> Setup fails { Bad } {
     fail Bad { why: "no parameter sets" }
 }
 
+test "an explicit HEVC track is an absolute index and survives a restart" {
+    let audio = mp4.Track { handler: mp4.AUDIO, codec: "aac", timescale: 48000 }
+    let m = mp4.Movie { size: 0, brand: 0, head: std.bytes.Bytes.new(), tracks: [
+        audio.clone(),
+        mp4.Track { handler: mp4.VIDEO, codec: "h264", timescale: 90000 },
+        move audio,
+        mp4.Track { handler: mp4.VIDEO, codec: "hevc", timescale: 24000 },
+        mp4.Track { handler: mp4.VIDEO, codec: "hevc", timescale: 30000 },
+    ] }
+    assert Units.of(m.clone(), false)?.timescale() == .Some(24000)
+    let u = Units.of_track(m.clone(), 4, false)?
+    assert u.timescale() == .Some(30000) && u.again().timescale() == .Some(30000)
+    for i in [0u64, 1, 2, 5, std.u64.MAX] {
+        assert (try Units.of_track(m.clone(), i, false)).is_err()
+    }
+}
+
 test "plain samples come out as they went in" {
     let forms = [Form {}, Form { depth: 10 }, Form { depth: 9 }, Form { wide: 48, crop: [1, 3, 2, 0] }, Form { wide: 16, high: 16 }, Form { wide: 80, high: 48, depth: 10, crop: [0, 1, 0, 5] }]
     for f in forms {

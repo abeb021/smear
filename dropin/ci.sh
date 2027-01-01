@@ -20,6 +20,9 @@ done
 echo "packages: $packages"
 blood build dropin -o /tmp/smear --release
 SMEAR_FFMPEG=/bin/echo /tmp/smear -version
+# Without ffmpeg, informational queries are answered natively; with it the handoff stays.
+env PATH=/nonexistent /tmp/smear -version | grep -q '^ffmpeg version 6.1-smear'
+env PATH=/nonexistent /tmp/smear -bsfs 2>/dev/null | grep -qx aac_adtstoasc
 test "$(/tmp/smear --skills)" = smear
 /tmp/smear --skill | cmp - .agents/skills/smear/SKILL.md
 /tmp/smear --skill smear | cmp - .agents/skills/smear/SKILL.md

@@ -76,7 +76,8 @@ fn layout_of(d: [u8]) -> Layout {
     if d.len() < 4 { return .Unknown }
     let elf = std.bytes.eq(d[..4], b"\x7FELF")
     let mach = std.bytes.eq(d[..4], b"\xCF\xFA\xED\xFE")
-    if !elf && !mach { return .Unknown }
+    let pe = std.bytes.eq(d[..2], b"MZ")
+    if !elf && !mach && !pe { return .Unknown }
     if elf && first_marker(d, b"libavformat.so.60\x00") < d.len() {
         let i = first_marker(d, b" version 6.1")
         if i < d.len() && (i + 12 == d.len() || d[i + 12] < '0' || d[i + 12] > '9') { return .Six }
@@ -85,7 +86,7 @@ fn layout_of(d: [u8]) -> Layout {
     // Require a modern section name even for the limited field set.
     let marker = first_marker(d, b"stream_groups\x00")
     if marker == d.len() { return .Unknown }
-    let lib = if mach { "libavformat.63.dylib" } else { "libavformat.so.63" }
+    let lib = if mach { "libavformat.63.dylib" } else if pe { "avformat-63.dll" } else { "libavformat.so.63" }
     // In a static build the option and section names usually lie together,
     // after many megabytes of code. Try them first, then handle distant names.
     let span: u64 = 1024 * 1024
@@ -164,7 +165,7 @@ fn inspect(d: [u8], purpose: Lookup) -> Option<Layout> {
 priv fn candidate(path: str, own: Option<std.sys.Stat>, purpose: Lookup) -> Option<Layout> needs { std.sys.Fs } {
     let name = std.path.OsPath.from_str(path)
     let s = std.sys.Fs.stat_follow_os(name) catch { _ => return .None }
-    if s.kind != .File || s.mode.to_u32() & 0o111 == 0 { return .None }
+    if s.kind != .File || (!(std.os.target() is .Windows) && s.mode.to_u32() & 0o111 == 0) { return .None }
     if own is .Some(o) {
         if o.inode == s.inode && o.inode_hi == s.inode_hi && o.dev == s.dev { return .None }
     }
@@ -184,8 +185,8 @@ fn locate(s: Setting, purpose: Lookup) -> Option<(str, Layout)> needs { std.sys.
         return .Some((s.named.clone(), layout))
     }
     let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
-    for folder in path.split(":") {
-        let name = if folder == "" { "./ffprobe" } else { "$folder/ffprobe" }
+    for folder in path.split(dropin.system.BETWEEN) {
+        let name = dropin.system.program_in(folder, "ffprobe")
         if candidate(name, own, purpose) is .Some(layout) { return .Some((move name, layout)) }
     }
     .None

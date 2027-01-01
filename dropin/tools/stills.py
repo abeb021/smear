@@ -53,6 +53,8 @@ def check(tool):
     def compare(src, vf="", fmt="rgb24", minimum=None):
         opts = ["-vf", vf] if vf else []
         args = ["-y", "-i", src, *opts]
+        Path("ours.png").unlink(missing_ok=True)
+        Path("ref.png").unlink(missing_ok=True)
         err = run(*args, "ours.png")
         ffmpeg(*args, "-update", "1", "ref.png")
         a, b = stream("ours.png"), stream("ref.png")
@@ -89,6 +91,34 @@ def check(tool):
                "pad=width=325:height=203:color=green"]:
         compare("a.png", vf)
     compare("a.png", "scale=iw:ih")
+    compare("a.png", "crop=iw/2:ih/2")
+    compare("a.png", "crop=iw*.55:ih*.55:iw*.11:ih*.13")
+    compare("a.png", "crop=100:100,scale=50:50", minimum=38)
+
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=642x362:r=10:d=3", "-c:v", "libx264", "film.mp4")
+    ffmpeg("-display_rotation", "90", "-i", "film.mp4", "-c", "copy", "turned.mov")
+    for src, vf in [("film.mp4", "crop=iw*.76:ih*.79:iw*.12:ih*.17"),
+                    ("film.mp4", "crop=203.4:207.4"),
+                    ("film.mp4", "crop=ih:ih,scale=150:150"),
+                    ("turned.mov", "crop=iw:iw"),
+                    ("film.mp4", "crop=201:205:3.5:5.5")]:
+        args = ["-ss", "1", "-i", src, "-frames:v", "1", "-vf", vf]
+        Path("ours.png").unlink(missing_ok=True)
+        Path("ref.png").unlink(missing_ok=True)
+        # Film scaling probes the installed FFmpeg for its chroma convention.
+        p = subprocess.run([tool, *args, "ours.png"], capture_output=True,
+                           env={**os.environ, "SMEAR_SAY": "1"}, check=True)
+        assert b"done by smear: film to png" in p.stderr, p.stderr
+        ffmpeg(*args, "ref.png")
+        assert stream("ours.png") == stream("ref.png"), vf
+        a, b = raw("ours.png", "rgb24"), raw("ref.png", "rgb24")
+        assert len(a) == len(b) > 0
+        if "scale" in vf:
+            assert sum((x-y)**2 for x, y in zip(a, b)) / len(a) < 10, vf
+        else:
+            assert a == b, vf
+    for vf in ["crop=101:101:exact=1", "crop=100:100:n:0", "crop=ih:ih,hflip"]:
+        run("-i", "film.mp4", "-frames:v", "1", "-vf", vf, "bad.png", fallback=True)
 
     for name, options in [("gray", ["-grayscale"]), ("full", ["-sample", "1x1"]),
                           ("progressive", ["-progressive", "-sample", "1x1"]),
@@ -116,11 +146,11 @@ def check(tool):
     for fmt in ["rgba", "gray"]:
         ffmpeg("-i", "a.png", "-pix_fmt", fmt, "-update", "1", fmt + ".png")
         run("-i", fmt + ".png", "-vf", "hflip", "bad.png", fallback=True)
-    for vf in ["hflip,transpose=1", "crop=10:10,scale=5:5", "scale=50:50,pad=60:60",
+    for vf in ["hflip,transpose=1", "scale=50:50,pad=60:60",
                "hflip=1", "transpose=4", "transpose=1:portrait", "pad=300:200",
                "pad=350:200:0:0:0XFa5A51", "pad=350:200:32:0", "pad=350:200:0:0:random", "pad=999999:100",
                "crop=0:15", "crop=320:100", "crop=10:10:310:0", "crop=10:10:-1:0",
-               "crop=10:10:0:0:1", "crop=15:15:x=1:x=2", "crop=iw/2:10"]:
+               "crop=10:10:0:0:1", "crop=15:15:x=1:x=2", "crop=iw/0:10"]:
         run("-i", "a.png", "-vf", vf, "not written.png", fallback=True)
     run("-i", "a.png", "-vf", "hflip", "-filter:v:0", "scale=32:32", "bad.png", fallback=True)
     run("-i", "a.png", "-vf", "hflip", "-frames:v", "2", "bad.png", fallback=True)

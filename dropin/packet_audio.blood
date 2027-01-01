@@ -1,23 +1,27 @@
-/// Whole AAC and Opus tracks for WAV extraction. Keep the stream numbers of
+/// AAC and Opus tracks for WAV extraction. Keep the stream numbers of
 /// the container for -map and reporting, not the numbers of a temporary file.
 namespace dropin
 
 struct PacketAudio {
     samples: u64
+    first: u64 = 0
+    start: u64 = 0
     song: Option<aac.Song> = .None
     page: Option<Page> = .None
 }
 
-fn packet_sound(c: Command, kind: Container, place: str, info: bool) -> Source needs { std.sys.Env, std.sys.Fs } fails { Hand } {
-    for name in ["ss", "sseof", "to", "t", "filter"] {
+fn packet_sound(mut c: Command, kind: Container, place: str, info: bool, part: Span) -> Source needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    for name in ["sseof", "filter"] {
         if c.inputs[0].has(name) || c.outputs[0].has(name) { fail hand("only whole sound tracks are extracted here") }
     }
-    let path = c.inputs[0].name
+    let window = part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_)
+    if window && (kind == .Transport || older_avformat()) { fail hand("the packet clock for this sound cut") }
+    let path = c.inputs[0].name.clone()
     let (fd, input) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     try {
         if kind == .Transport { return transport_sound(path, fd, input.size, "$place.aac", info)? }
-        matroska_sound(path, fd, info)?
+        matroska_sound(path, fd, info, part, window, mut c.outputs[0])?
     } catch {
         mp4.Bad { why } => fail hand(why)
         opus.Bad { why } => fail hand(why)
@@ -62,25 +66,28 @@ fn check_matroska_element(fd: std.os.Fd, at: u64, e: mkv.Element, size: u64) nee
     if body.len() != e.size - 6 || std.hash.crc32(body.view_of()) != std.bytes.load_u32_le(head.view_of(), 2) { fail odd }
 }
 
-priv fn matroska_sound(path: str, fd: std.os.Fd, info: bool) -> Source needs { std.sys.Env, std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError, opus.Bad, aac.Refused } {
+priv fn matroska_sound(path: str, fd: std.os.Fd, info: bool, part: Span, window: bool, mut out: Part) -> Source needs { std.sys.Env, std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError, opus.Bad, aac.Refused } {
     // The strict reader also rejects laces, invisible blocks, mid-track
     // padding, changes of settings and more than one segment.
     let f = mkv.File.read(fd, .Webm, true)?
     let odd = hand("WAV extraction needs one continuous AAC or Opus track")
     if f.incomplete || f.damaged != 0 || f.another ||
-       f.beside || f.chapters || !f.attachments.is_empty() || f.tick != 1_000_000 || f.tracks.len() > 2 { fail odd }
+       f.beside || f.chapters || !f.attachments.is_empty() || f.tick != 1_000_000 { fail odd }
     let kinds: Vec<Kind> = []
-    let audio = f.tracks.len()
+    let video = false
     for i in 0..f.tracks.len() {
         let t = f.tracks[i]
-        if t.number == 0 || (i != 0 && t.number == f.tracks[0].number) || t.packets.is_empty() ||
+        for j in 0..i { if t.number == f.tracks[j].number { fail odd } }
+        if t.number == 0 || t.packets.is_empty() ||
            t.closed != "" || t.front.len != 0 || t.stretch != 1.0 || t.forced || t.drop_front != 0 { fail odd }
-        if t.kind == 2 && audio == f.tracks.len() {
-            audio = i
+        if t.kind == 2 && (t.codec_id == "A_AAC" || t.codec_id == "A_OPUS") {
             kinds.push(.Audio)
-        } else if t.kind == 1 && t.codec_id.starts_with("V_") { kinds.push(.Video) } else { fail odd }
+        } else if !video && t.kind == 1 && t.codec_id.starts_with("V_") {
+            video = true
+            kinds.push(.Video)
+        } else { fail odd }
     }
-    if audio == f.tracks.len() { fail odd }
+    let audio = sound_track(path, kinds, mut out)?
     let t = f.tracks[audio]
     let head = f.head.view_range(t.settings.at, t.settings.at + t.settings.len)
     let packets = PacketAudio { samples: 0 }
@@ -111,10 +118,42 @@ priv fn matroska_sound(path: str, fd: std.os.Fd, info: bool) -> Source needs { s
     } else { fail odd }
     if t.output_rate != 0.0 && t.output_rate != rate.to_f64() { fail odd }
     let first = t.packets[0].begin()
+    if window {
+        if f.tracks.len() > (if video { 2 } else { 1 }) || rate != 48000 || t.rate != 48000.0 { fail odd }
+        let origin = first
+        for v in f.tracks { origin = std.num.min(origin, v.packets[0].begin()) }
+        packets.start = (first - origin).to_u64() * 1000
+        if part.seek is .Some(us) {
+            // Audio-only seeks can start at a cluster cue or a nearby
+            // packet. Reapplying pre-skip at the wrong packet shifts the cut.
+            if !video { fail hand("input seeking in audio-only Matroska") }
+            if us % 1000 != 0 || us > 86_400_000_000 { fail odd }
+            let target = origin + (us / 1000).to_i64()
+            let delay = mp4.scale(t.delay, 1000, 1_000_000_000)?.to_i64()
+            for v in f.tracks {
+                if v.kind != 1 { continue }
+                if !v.packets[0].key || v.packets[0].begin() != origin { fail odd }
+                for i in 1..v.packets.len() {
+                    if v.packets[i].key && v.packets[i].begin() <= target { fail odd }
+                }
+            }
+            while packets.first < t.packets.len() && t.packets[packets.first].begin() - delay < origin { packets.first += 1 }
+            if packets.first >= t.packets.len() { fail odd }
+            let start = t.packets[packets.first].begin() - origin
+            if coding == .Aac {
+                if start != delay { fail odd }
+                skip = 0
+                start -= delay
+            }
+            packets.start = start.to_u64() * 1000
+        }
+    }
     let previous = -1i64
     let buf = WebBuffer {}
     let last = 0u64
-    for k in t.packets {
+    let discarded = 0u64
+    for i in 0..t.packets.len() {
+        let k = t.packets[i]
         // Millisecond PTS and CodecDelay are rounded separately. Compare
         // with the sample clock, not the previous rounded packet duration.
         let ms = k.begin() - first
@@ -124,8 +163,10 @@ priv fn matroska_sound(path: str, fd: std.os.Fd, info: bool) -> Source needs { s
         let size = k.size.to_u64()
         if coding == .Aac {
             if size == 0 || size > 8192 { fail odd }
-            song.place.push(k.place())
-            song.size.push(k.size)
+            if i >= packets.first {
+                song.place.push(k.place())
+                song.size.push(k.size)
+            }
             last = 1024
         } else {
             if size == 0 || size > opus.MOST_PACKET { fail odd }
@@ -138,7 +179,9 @@ priv fn matroska_sound(path: str, fd: std.os.Fd, info: bool) -> Source needs { s
         }
         if t.step != 0 && mp4.scale(t.step, rate, 1_000_000_000)? != last { fail odd }
         packets.samples += last
+        if i < packets.first { discarded += last }
     }
+    packets.samples -= discarded
     let cut = mp4.scale(t.drop_end, rate, 1_000_000_000)?
     if cut >= last || (t.drop_end != 0 && cut == 0) || packets.samples <= skip + cut { fail odd }
     // With pre-skip and padding in the same packet, decoder versions

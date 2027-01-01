@@ -26,14 +26,16 @@ def pictures(pattern, fmt, start, width=96, count=13):
        "-vf", "setsar=1", "-pix_fmt", fmt, "-threads", "1", "-start_number", str(start), pattern, data=raw)
 
 
-def decoded(movie, rate, count, jpeg):
+def decoded(movie, rate, count, jpeg, dimensions):
     probe = subprocess.check_output(["ffprobe", "-v", "error", "-of", "json",
         "-show_streams", "-show_format", "-show_entries", "frame=pts", movie], timeout=20)
     info = json.loads(probe)
     stream, = info["streams"]
     assert (stream["codec_name"], stream["codec_tag_string"]) == ("h264", "avc1")
     colour = None
-    assert (stream["width"], stream["height"], stream["field_order"]) == (96, 64, "progressive")
+    assert (stream["width"], stream["height"], stream["field_order"]) == (*dimensions, "progressive")
+    if dimensions != (96, 64):
+        assert stream["display_aspect_ratio"] == "3:2", stream
     assert stream["disposition"]["default"] and not stream["disposition"]["attached_pic"]
     if jpeg:
         colour = (stream["pix_fmt"], stream["color_range"], stream["chroma_location"])
@@ -68,8 +70,9 @@ def check(tool):
     pictures("wide%d.JPEG", "yuvj422p", 1)
     pictures("full%d.jpeg", "yuvj444p", 0)
 
-    def run(pattern, before=(), after=(), *, rate=None, count=13, fmt=None, use="ours"):
-        args = ["-y", *before, "-i", pattern, "-c:v", "libx264", "-pix_fmt", "yuv420p", *after, str(movie)]
+    def run(pattern, before=(), after=(), *, rate=None, count=13, fmt=None, use="ours", dimensions=(96, 64), default=False):
+        codec = [] if default else ["-c:v", "libx264"]
+        args = ["-y", *before, "-i", pattern, *codec, "-pix_fmt", "yuv420p", *after, str(movie)]
         prior = movie.read_bytes() if movie.exists() else None
         p = subprocess.run([tool, *args], capture_output=True, timeout=30, env=dict(refusal if rate is None else env, SMEAR_USE=use))
         assert not list(Path(".").glob(".*smear*")) and b"unexpectedly" not in p.stderr, p.stderr
@@ -95,9 +98,9 @@ def check(tool):
             clock = mvhd + (24 if data[mvhd + 4] == 1 else 16)
             assert int.from_bytes(data[clock:clock+4], "big") == 1000
         ff(*args[:-1], "reference.mp4")
-        (a, ours), (b, ref) = [decoded(m, Fraction(rate), count, jpeg) for m in (movie, "reference.mp4")]
+        (a, ours), (b, ref) = [decoded(m, Fraction(rate), count, jpeg, dimensions) for m in (movie, "reference.mp4")]
         assert a == b, (args, a, b)
-        size = 96 * 64 * 3 // 2
+        size = dimensions[0] * dimensions[1] * 3 // 2
         assert len(ours) == len(ref) == size * count
         for i in range(0, len(ours), size):
             error = sum(abs(a - b) for a, b in zip(ours[i:i+size], ref[i:i+size])) / size
@@ -107,9 +110,20 @@ def check(tool):
     opaque = run(rgb, ["-r", "25"], rate=25, fmt="rgb24")
     transparent = run(png, ["-framerate", "25"], ["-r", "25"], rate=25, fmt="rgba")
     assert transparent == opaque
+    run(rgb, ["-framerate", "24"], rate=24, fmt="rgb24", use="best", default=True)
+    run(png, ["-framerate", "24"], ["-vf", "scale=48:-2"], rate=24,
+        fmt="rgba", use="best", dimensions=(48, 32))
+    run(rgb, after=["-vf", "scale=iw/2:ih"], rate=25, fmt="rgb24", dimensions=(48, 64))
+    run(png, after=["-vf", "scale=47:32"])
+    run(png, after=["-vf", "scale=48:32,hflip"])
+    saved = fake.read_text()
+    fake.write_text(saved.replace("--enable-libx264", "--disable-libx264"))
+    run(rgb, default=True)
+    fake.write_text(saved)
     run(png, ["-r", "30000/1001", "-start_number", "4"], ["-r", "60000/2002"],
         rate="30000/1001", count=10, fmt="rgba")
     start = ["-start_number", "8"]
+    run(jpg, start, ["-vf", "scale=48:-2"], rate=25, fmt="yuvj420p", dimensions=(48, 32))
     run(jpg, ["-start_number", "4", "-framerate", "25"], ["-crf", "20", "-preset", "medium", "-movflags", "+faststart"],
         rate=25, fmt="yuvj420p", use="best")
     run(jpg, ["-start_number", "11", "-r", "24"], ["-r", "24.0"], rate=24, count=10, fmt="yuvj420p")

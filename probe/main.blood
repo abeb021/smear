@@ -17,24 +17,19 @@ pub fn run(move given: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.sys.
     let s = Setting.read()
     let args: Vec<std.bytes.Bytes> = []
     for a in move given { if a.view_of() == std.bytes.of_str(SAY).view_of() { s.say = true } else { args.push(move a) } }
-    let ready = try prepare(s, args)
+    let part = dropin.system.part()
+    let ready = try prepare(s, args, part)
     let a = match move ready {
         .Ok(x) => move x
-        .Err(Hand { why }) => return hand_over(s, args, why)
+        .Err(Hand { why }) => {
+            if part is .Some(words) { return refuse(dropin.system.Note.of(words[1]), why) }
+            return hand_over(s, args, why)
+        }
     }
+    if part is .Some(words) { return finish(a, s, dropin.system.Note.of(words[1])) }
     // The job runs in a process of its own: if it ends by a fault, ffprobe can still do all of it.
     let note = dropin.system.Note.new()
-    let .Some(end) = dropin.system.split() else {
-        let r = try answer(a, s, note)
-        match move r {
-            .Ok(status) => dropin.system.leave(status)
-            .Err(Hand { why }) => {
-                note.write(why)
-                dropin.system.leave(NOT_OURS)
-            }
-        }
-        return 0
-    }
+    let .Some(end) = dropin.system.split(if a.layout is .Some(layout) { number_of(layout) } else { "" }, note) else { return finish(a, s, note) }
     let told = note.read()
     match end {
         .Status(0) => return 0,
@@ -48,16 +43,45 @@ pub fn run(move given: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Env, std.sys.
     hand_over(s, args, if end == .Status(NOT_OURS) { told } else { "smear itself ended unexpectedly" })
 }
 
-/// Everything before the input is opened.
-priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+/// The part of the child: it answers and ends.
+priv fn finish(a: Ask, s: Setting, note: dropin.system.Note) -> u8 needs { std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } {
+    let r = try answer(a, s, note)
+    match move r {
+        .Ok(status) => dropin.system.leave(status)
+        .Err(Hand { why }) => return refuse(note, why)
+    }
+    0
+}
+
+/// Leaves the job to ffprobe, and with that to the parent.
+priv fn refuse(note: dropin.system.Note, why: str) -> u8 needs { dropin.system.Kernel } {
+    note.write(why)
+    dropin.system.leave(NOT_OURS)
+    0
+}
+
+/// The layouts by the number that a second process is told; see [[dropin.system.split]].
+priv const LAYOUTS: [Layout; 5] = [.Unknown, .Six, .Nine, .NineOne, .Selected]
+
+priv fn number_of(layout: Layout) -> str {
+    for i in 0..LAYOUTS.len() { if LAYOUTS[i] == layout { return "$i" } }
+    "0"
+}
+
+/// Everything before the input is opened. With `part` this is the second process, for which the first has looked at the installed ffprobe.
+priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, part: Option<Vec<str>>) -> Ask needs { std.sys.Env, std.sys.Fs } fails { Hand } {
     if s.wish == .Theirs { fail hand("SMEAR_USE=ffmpeg") }
     if std.sys.Env.var("FFREPORT") is .Some(_) { fail hand("FFREPORT is set") }
     let words: Vec<str> = []
     for a in args { words.push(a.to_str() catch { _ => fail hand("a word of the command is not UTF-8") }) }
     let a = Ask.read(words)?
     if s.wish != .Ours {
-        if locate(s, .ReadLayout) is .Some((_, layout)) {
-            a.use_layout(layout)?
+        let layout: Option<Layout> = if part is .Some(words) {
+            if words.len() < 3 || words[2] == "" { .None } else { .Some(LAYOUTS[std.num.min(std.num.parse_u64(words[2]) ?? 0, LAYOUTS.len() - 1)]) }
+        } else if locate(s, .ReadLayout) is .Some((_, found)) { .Some(found) } else { .None }
+        if layout is .Some(found) {
+            a.layout = .Some(found)
+            a.use_layout(found)?
         }
     }
     a
@@ -80,7 +104,7 @@ priv fn answer(a: Ask, s: Setting, note: dropin.system.Note) -> i32 needs { std.
     let code: i32 = 0
     let w = Writer.new(a.style)
     let _ = r.write(mut w, a.wants, picked, a.look, { mut out =>
-        code = dropin.system.write_all(1, out.view_of())
+        code = dropin.system.write_out(out.view_of())
         out.clear()
         code == 0
     })

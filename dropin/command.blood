@@ -93,7 +93,7 @@ pub fn Command.read(args: Vec<str>) -> Command fails { Hand } {
         // Leave ambiguous groups to ffmpeg; check the muxer in check_early.
         if !last_output || c.inputs.len() != 1 || c.outputs.len() != 1 { fail hand("the option ${open[0].written} stands behind the last file") }
         for g in open {
-            if g.written == "-vn" || g.faststart() { continue }
+            if g.written == "-vn" || g.name == "movflags" || g.name == "start_number" || g.name == "update" || g.name == "loop" || g.name.starts_with("hls_") { continue }
             if g.name == "c" && g.streams == "a" && (g.value == "copy" || g.value == "libopus") { continue }
             fail hand("the option ${g.written} stands behind the last file")
         }

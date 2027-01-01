@@ -2,5 +2,8 @@
 Package {
     name: "dropin.system"
     caps: [.Fs, .Stdio, .Env]
-    ffi: Ffi { symbols: ["execv", "isatty", "dup2", "lseek", "umask", "statx", "getattrlist", "listxattr", "chmod", "pipe", "read", "write", "pread", "pwrite", "waitpid", "kill", "sigprocmask", "sigwait", "signal", "smear_child", "prctl", "fork", "_exit", "close", "setsid", "usleep", "close_range", "geteuid", "getegid"] }
+    ffi: Ffi {
+        symbols: ["smear_win_*", "execv", "isatty", "dup2", "lseek", "umask", "statx", "getattrlist", "listxattr", "llistxattr", "chmod", "pipe", "read", "write", "pread", "pwrite", "waitpid", "kill", "sigprocmask", "sigwait", "signal", "smear_child", "prctl", "fork", "_exit", "close", "setsid", "usleep", "close_range", "geteuid", "getegid"]
+        windows: Link { c_sources: ["native/windows.c"], c_flags: ["-O2", "-Wall"], libs: ["advapi32"] }
+    }
 }

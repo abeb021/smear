@@ -17,7 +17,7 @@ pub struct Place {
 pub fn split_path(p: str) -> (str, str) {
     let b: [u8] = p
     let at = b.len()
-    while at > 0 && b[at - 1] != '/' { at -= 1 }
+    while at > 0 && !dropin.system.is_slash(b[at - 1]) { at -= 1 }
     (p[..at].clone(), p[at..].clone())
 }
 
@@ -37,9 +37,9 @@ pub fn ending_of(p: str) -> str {
 pub fn is_plain(name: str) -> bool {
     let b: [u8] = name
     if b.len() == 0 || b[0] == '-' { return false }
-    for x in b {
+    for x in b[dropin.system.drive_of(b)..] {
         if x == ':' { return false }
-        if x == '/' || x == '.' { break }
+        if dropin.system.is_slash(x) || x == '.' { break }
     }
     // A comma or an option behind the name belongs to protocols only, which need the colon.
     true
@@ -50,13 +50,13 @@ pub fn is_plain(name: str) -> bool {
 pub fn Place.of(name: str, over: Option<bool>) -> Place needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } {
     if !is_plain(name) { fail hand("the output $name is not a plain file") }
     let (folder, leaf) = split_path(name)
-    if leaf == "" || leaf == "." || leaf == ".." || leaf.len() > 200 { fail hand("the output $name is not a plain file") }
+    if leaf == "" || leaf == "." || leaf == ".." || leaf.len() > 200 || dropin.system.is_odd_leaf(leaf) { fail hand("the output $name is not a plain file") }
     let where = if folder == "" { "." } else { folder.clone() }
     let there = try std.sys.Fs.stat(name)
     if there is .Ok(s) {
         // Without -y ffmpeg asks, and with -n it stops.
         if over != .Some(true) { fail hand("the output $name exists already") }
-        if s.kind != .File || s.nlink != 1 || s.mode.to_u32() & 0o7777 != 0o666 & (0o777 ^ dropin.system.mask()) { fail hand("the output $name is a link or has rights of its own") }
+        if s.kind != .File || s.nlink != 1 || (!(std.os.target() is .Windows) && s.mode.to_u32() & 0o7777 != 0o666 & (0o777 ^ dropin.system.mask())) { fail hand("the output $name is a link or has rights of its own") }
         if !dropin.system.is_mine(name, where) { fail hand("the output $name has a different owner, group or special attributes") }
     }
     let s = std.sys.Fs.stat(where) catch { _ => fail hand("the folder of $name cannot be read") }

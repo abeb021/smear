@@ -233,23 +233,27 @@ pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what:
     let picks = choose(mut c.outputs[0], [kinds.clone()])?
     let sounds: Vec<Stream> = [x for x in picks if kinds[x.number] == .Audio]
     if picks.len() != sounds.len() + 1 || picks[0].number != number || sounds.len() > 1 { fail hand("the output would get other streams than one picture and one sound") }
-    let film = Film.open(path, move movie, track, step, others)?
+    let turning: Turning = if kind == .Movie && r.known.ink == .H264 { .Encode } else { .Refuse }
+    let film = Film.open(path, move movie, track, step, others, turning)?
     if film.sheet.rare() || film.looks.fields { fail hand("pictures with more than 8 bits, 4:2:2 or fields are encoded") }
     if r.known.ink == .Vp9 {
         let tags = tags_of_movie(film.movie)
         if tags.odd != "" || !tags.list.is_empty() || film.looks.placed { fail hand("VP9 needs metadata or chroma positioning that cannot be preserved") }
     }
-    let chain = Chain.new(film.sheet.w, film.sheet.h, film.sheet.pixel)
+    let chain = film.rotation.chain(film.sheet)
+    chain.full = film.sheet.full
     if nodes.len() == 1 && (nodes[0].name == "drawtext" || nodes[0].name == "subtitles") {
         if part.skip is .Some(_) || size is .Some(_) { fail hand("text with a cut or a resize") }
-        chain.caption = .Some(Writing.parse(nodes[0])?)
+        let writing = Writing.parse(nodes[0])?
+        writing.space = film.sheet.paint_space()?
+        chain.caption = .Some(move writing)
     } else { chain.add(nodes)? }
     let logo: Option<Page> = .None
     if overlay is .Some(node) {
         let (still, pixels) = read_picture(c.inputs[1].name)?
         let each: u64 = match still.grain { .Rgb => 3, .Rgba => 4, _ => fail hand("a PNG overlay without RGB colours") }
         if pulse.m.info { logo = .Some(page_of_picture(c.inputs[1].name, still)?) }
-        let stamp = Stamp.of(still.w, still.h, pixels, each)?
+        let stamp = Stamp.of(still.w, still.h, pixels, each, film.sheet.paint_space()?)?
         chain.lay(node, move stamp)?
     }
     if size is .Some(z) {

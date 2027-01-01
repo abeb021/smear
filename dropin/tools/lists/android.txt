@@ -1,0 +1,32 @@
+# Films laid out as Android writes them, made by android_media.py.
+remux | -y -i steady.mp4 -c copy o.mp4
+remux | -y -i turned.mp4 -c copy o.mp4
+remux | -y -i fast.mp4 -c copy -movflags +faststart o.mp4
+remux | -y -i late.mp4 -c copy o.mp4
+remux | -y -i turned.mp4 -c copy o.mov
+remux | -y -i fast.mp4 -c copy o.mov
+trim | -y -ss 1 -i steady.mp4 -t 1 -c copy o.mp4
+trim | -y -ss 1.2 -i turned.mp4 -t 1.5 -c copy o.mp4
+trim | -y -ss 1.2 -to 3.1 -i fast.mp4 -c copy o.mp4
+trim | -y -ss 1.2 -i late.mp4 -t 1.5 -c copy o.mp4
+trim | -y -i late.mp4 -t 2 -c copy o.mp4
+trim | -y -i turned.mp4 -ss 0.7 -to 2.9 -c copy o.mp4
+trim | -y -ss 2.5 -i untagged.mp4 -c copy o.mp4
+trim | -y -ss 1.2 -i turned.mp4 -t 1.5 -c copy o.mov
+sound | -y -i turned.mp4 -vn -c copy o.m4a
+pictures | -y -ss 1 -i turned.mp4 -an -c copy o.mp4
+strip | -y -i turned.mp4 -map_metadata -1 -c copy o.mp4
+strip | -y -ss 1.2 -i fast.mp4 -t 1.5 -map_metadata -1 -c copy o.mp4
+strip | -y -i late.mp4 -map_metadata -1 -c copy o.mov
+strip | -y -i late.mp4 -map_metadata -1 -vn -c copy o.m4a
+strip | -y -i turned.mp4 -map_metadata -1 -movflags use_metadata_tags -c copy o.mp4
+keep | -y -i turned.mp4 -movflags use_metadata_tags -c copy o.mp4
+keep | -y -ss 1.2 -i fast.mp4 -t 1.5 -movflags +use_metadata_tags+faststart -c copy o.mp4
+keep | -y -i late.mp4 -movflags use_metadata_tags -c copy o.mov
+# What is left to FFmpeg
+other | -y -i other_maker.mp4 -c copy o.mp4
+other | -y -ss 1 -i other_maker.mp4 -t 1 -c copy o.mp4
+other | -y -i rare_value.mp4 -c copy o.mp4
+other | -y -i turned.mp4 -map_metadata 0 -c copy o.mp4
+other | -y -i turned.mp4 -map_metadata -1 -c:v libx264 -c:a copy o.mp4
+other | -y -i steady.mp4 -movflags frag_keyframe -c copy o.mp4

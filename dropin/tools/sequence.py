@@ -70,6 +70,13 @@ def check(tool, root):
     for extra in [("-crf", "x"), ("-crf", "60"), ("-preset", "nosuch"), ("-g", "10"), ("-b:v", "1M"), ("-movflags", "frag_keyframe")]:
         run(*extra)
     run(start=100)
+    # A directory listing can spell a readable frame differently from the pattern.
+    for index in (0, 19):
+        extra = root / f"img{index:04d}.PNG"
+        extra.write_bytes(png(40))
+        if extra.with_suffix(".png").exists():
+            run()
+        extra.unlink()
     bad = root / "img0012.png"
     bad.unlink()
     run()

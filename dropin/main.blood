@@ -8,10 +8,7 @@ pub fn main() -> u8 {
 /// Whether this program was called by the name `ffprobe` or `smear-probe`, as through a link of that name. Then it takes the command line of ffprobe.
 priv fn is_probe() -> bool needs { std.sys.Env } {
     let .Some(name) = std.os.argv0_bytes() else { return false }
-    let d = name.view_of()
-    let at = d.len()
-    while at > 0 && d[at - 1] != '/' { at -= 1 }
-    std.bytes.eq(d[at..], b"ffprobe") || std.bytes.eq(d[at..], b"smear-probe")
+    dropin.system.is_called(name.view_of(), "ffprobe") || dropin.system.is_called(name.view_of(), "smear-probe")
 }
 
 /// Tell who does the job, as SMEAR_SAY=1 does.
@@ -19,6 +16,8 @@ pub const SAY: str = "-smear_say"
 
 /// `tls` says that this is the program that can open addresses of the kind `https:`.
 pub fn run(move given: Vec<std.bytes.Bytes>, tls: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
+    let part = dropin.system.part()
+    if part is .Some(words) { if words.len() == 7 && words[0] == dropin.system.BROOM { return sweep_later(words) } }
     // Only intercept a complete skill request. A media argument can itself be "--skill".
     if given.len() == 1 || given.len() == 2 {
         let list = given.len() == 1 && std.bytes.eq(given[0].view_of(), b"--skills")
@@ -33,11 +32,41 @@ pub fn run(move given: Vec<std.bytes.Bytes>, tls: bool) -> u8 needs { std.sys.En
     let args: Vec<std.bytes.Bytes> = []
     for a in move given { if a.view_of() == std.bytes.of_str(SAY).view_of() { s.say = true } else { args.push(move a) } }
     if tls && args.len() == 1 && args[0].view_of() == std.bytes.of_str(HELLO).view_of() { return 0 }
-    let r = try prepare(s, args, tls)
+    // Informational queries answer locally when no ffmpeg is installed; with
+    // ffmpeg present (or named) the established handoff stays untouched.
+    if is_query(args) && answers_locally(s, find_other(s) is .Some(_)) && answer_query(args) { return 0 }
+    let r = try prepare(s, args, tls, part)
     match move r {
-        .Ok(x) => watch(s, args, move x)
-        .Err(Hand { why }) => hand_over(s, args, why)
+        .Ok(x) => if part is .Some(words) { finish(s, move x, dropin.system.Note.of(words[1])) } else { watch(s, args, move x) }
+        .Err(Hand { why }) => {
+            if part is .Some(words) {
+                // The first process came past this place, and looks after everything.
+                dropin.system.Note.of(words[1]).write(why)
+                dropin.system.leave(NOT_OURS)
+            }
+            hand_over(s, args, why)
+        }
     }
+}
+
+/// What a second process of this program has to know of the first: the places of the output and of standard input, one in a line. See [[dropin.system.split]].
+priv fn Ready.told(x: Ready) -> str { "${x.place.temp}\n${x.place.folder}\n${x.place.room}\n${x.kept.folder}\n${x.begun}" }
+
+/// The process that cleans up when the others were killed.
+priv fn sweep_later(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, dropin.system.Kernel } {
+    // Only folders that this program named go away, whatever stands in the environment.
+    for i in 3..6u64 { if words[i] != "" && !split_path(words[i]).1.contains("smear-") { return 1 } }
+    if !dropin.system.wait_for_end(words[1]) { return 0 }
+    let place = Place { name: "", temp: "", folder: words[3].clone(), room: words[4].clone() }
+    let kept = Kept { folder: words[5].clone() }
+    // The files of a process that was killed stay open for a moment.
+    for _ in 0..50 {
+        place.sweep()
+        kept.forget()
+        if !(std.sys.Fs.exists(place.folder) ?? false) && !(std.sys.Fs.exists(place.room) ?? false) && !(std.sys.Fs.exists(kept.folder) ?? false) { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    0
 }
 
 /// A command that may be for us, before any input was opened.
@@ -57,27 +86,14 @@ priv const NOT_OURS: i32 = 3
 
 /// Does the job in a process of its own and looks after it. Whatever happens there, nothing is left behind, and ffmpeg can still do the whole job in this process.
 priv fn watch(s: Setting, args: Vec<std.bytes.Bytes>, move x: Ready) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
-    let .Some(broom) = dropin.system.Broom.new() else {
+    let .Some(broom) = dropin.system.Broom.new(x.told()) else {
         x.place.sweep()
         x.kept.forget()
         dropin.system.leave(0)
         return 0
     }
     let note = dropin.system.Note.new()
-    let .Some(end) = dropin.system.split() else {
-        let r = try do_it(s, mut x, note)
-        match move r {
-            .Ok(what) => {
-                if s.say { std.sys.Stdio.eprintln("smear: done by smear: $what") }
-                dropin.system.leave(0)
-            }
-            .Err(Hand { why }) => {
-                note.write(why)
-                dropin.system.leave(NOT_OURS)
-            }
-        }
-        return 0
-    }
+    let .Some(end) = dropin.system.split(x.told(), note) else { return finish(s, move x, note) }
     let told = note.read()
     let out = if end == .Status(0) { Option<u64>.Some(0) } else { flowed(x.place) }
     if end == .Status(0) {
@@ -124,11 +140,28 @@ priv fn watch(s: Setting, args: Vec<std.bytes.Bytes>, move x: Ready) -> u8 needs
     hand_over(s, args, told)
 }
 
+/// The part of the child: it does the job and ends.
+priv fn finish(s: Setting, move x: Ready, note: dropin.system.Note) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
+    let r = try do_it(s, mut x, note)
+    match move r {
+        .Ok(what) => {
+            if s.say { std.sys.Stdio.eprintln("smear: done by smear: $what") }
+            dropin.system.leave(0)
+        }
+        .Err(Hand { why }) => {
+            note.write(why)
+            dropin.system.leave(NOT_OURS)
+        }
+    }
+    0
+}
+
 /// What the child notes when bytes begin to go to standard output: from there on nobody can begin anew.
 priv const POURED: str = "poured"
 
 /// Reads the command and refuses what no job can use. Nothing is written yet but empty folders for what comes from standard input or goes to standard output.
-priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool) -> Ready needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } fails { Hand } {
+/// With `part` this is the second process of a job, for which the first has made these places.
+priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool, part: Option<Vec<str>>) -> Ready needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } fails { Hand } {
     if s.wish == .Theirs { fail hand("SMEAR_USE=ffmpeg") }
     // ffmpeg writes a log file when this is set.
     if std.sys.Env.var("FFREPORT") is .Some(_) { fail hand("FFREPORT is set") }
@@ -161,20 +194,25 @@ priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool) -> Ready need
     }
     let piped = c.inputs.len() == 1 && is_stdin(c.inputs[0].name)
     if piped && format != "wav" && format != "s16le" && format != "flac" && format != "ipod" && format != "null" { fail hand("$format is made of standard input") }
-    let aside = is_stdout(c.outputs[0].name) || (format == "null" && c.outputs[0].name == "/dev/null")
-    let place = if aside {
+    let aside = is_stdout(c.outputs[0].name) || (format == "null" && dropin.system.is_nowhere(c.outputs[0].name))
+    let place = if part is .Some(words) {
+        if words.len() != 7 { fail hand("the first process said something unknown") }
+        begun = std.num.parse_u64(words[6]) ?? begun
+        Place { name: if aside { "-" } else { c.outputs[0].name.clone() }, temp: words[2].clone(), folder: words[3].clone(), room: words[4].clone() }
+    } else if aside {
         // Only what can be written from its first byte to its last goes to standard output, and it goes there when all of it is right.
         if format != "null" && format != "s16le" && format != "s24le" && format != "f32le" && format != "rawvideo" && format != "yuv4mpegpipe" && Script.of_format(format) is .None { fail hand("$format goes to standard output") }
         let folder = hidden_folder("out")?
         Place { name: "-", temp: "$folder/out", folder }
     } else { Place.of(c.outputs[0].name, m.over)? }
-    errdefer place.sweep()
-    if !aside { place.reserve()? }
-    if far { place.room = hidden_folder("far")? }
-    if !aside && !far && c.inputs[0].asks("f") != "x11grab" { for p in c.inputs { check_apart(p.name, c.outputs[0].name)? } }
+    // What the first process made it also removes.
+    errdefer if part is .None { place.sweep() }
+    if part is .None && !aside { place.reserve()? }
+    if part is .None && far { place.room = hidden_folder("far")? }
+    if part is .None && !aside && !far && c.inputs[0].asks("f") != "x11grab" { for p in c.inputs { check_apart(p.name, c.outputs[0].name)? } }
     let kept = Kept {}
     if piped {
-        kept = Kept.new()?
+        kept = if part is .Some(words) { Kept { folder: words[5].clone(), place: dropin.system.place_of_stdin() } } else { Kept.new()? }
         c.called = c.inputs[0].name.clone()
         c.flows = kept.place is .None
         c.inputs[0].name = "${kept.folder}/in"
@@ -227,36 +265,51 @@ priv fn do_it(s: Setting, mut x: Ready, note: dropin.system.Note) -> str needs {
     what
 }
 
+/// Output options that belong to one muxer alone. ffmpeg accepts them on
+/// other outputs and ignores them there, because that muxer has no such option.
+priv fn unused_for_output(name: str, format: str) -> bool {
+    match name {
+        "movflags" => format != "mp4" && format != "mov" && format != "ipod",
+        "hls_time" | "hls_list_size" | "hls_playlist_type" | "hls_segment_filename" | "hls_segment_type" => format != "hls",
+        "start_number" => format != "hls" && format != "image2",
+        "update" => format != "image2",
+        "loop" => format != "gif" && format != "image2",
+        _ => false,
+    }
+}
+
 /// Which options a job for this format could use at all. What is not among them ends here, before any file is opened; [[Command.leftover]] asks once more at the end.
 priv fn check_early(mut c: Command, format: str) fails { Hand } {
     let movie = format == "mp4" || format == "mov" || format == "ipod"
     for g in c.trailing {
+        if unused_for_output(g.name, format) { continue }
         if g.faststart() && !movie { continue }
         if g.name == "vn" && "ipod opus wav flac mp3".split(" ").contains(format) { continue }
         if g.name == "c" && ((format == "ipod" && g.value == "copy") || (format == "opus" && g.value == "libopus")) { continue }
         fail hand("the option ${g.written} stands behind the last file")
     }
     // yt-dlp supplies +faststart to every muxer. Only MOV-family jobs
-    // should see it; keep the original argument bytes intact for handoff.
-    if !movie {
-        for i in 0..c.outputs[0].given.len() {
-            if c.outputs[0].given[i].faststart() {
-                let _ = c.outputs[0].given.try_remove(i)
-                break
-            }
-        }
+    // should see it, and muxer options of other containers are ignored too;
+    // keep the original argument bytes intact for handoff.
+    let i = 0u64
+    while format != "segment" && i < c.outputs[0].given.len() {
+        if unused_for_output(c.outputs[0].given[i].name, format) {
+            let _ = c.outputs[0].given.try_remove(i)
+        } else { i += 1 }
     }
     let out = c.outputs[0]
     let copied = out.copies("v") && out.copies("a")
     let names = match format {
-        "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags crf g bf profile level tag s" }
+        "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags map_metadata bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags crf g bf profile level tag s" }
         "webm" => if copied || c.inputs.len() > 1 { "f c map movflags" } else { "f c ss t to map an sn dn ar ac b q filter threads preset pix_fmt crf g profile level s" }
         "matroska" => "f c map movflags",
+        "segment" => "f c segment_time"
         "hls" => "f c map vn an sn dn hls_time hls_list_size hls_playlist_type hls_segment_filename hls_segment_type start_number"
         "image2" => "f c ss t to map an sn dn frames filter q start_number update lossless"
         "srt" | "webvtt" | "ass" => "f c map vn an dn"
         "gif" => "f c ss t to an sn dn loop filter"
         "rawvideo" | "yuv4mpegpipe" => "f c ss t to map an sn dn frames filter pix_fmt"
+        "wav" => "f c ss t to map vn sn dn ar ac b filter compression_level threads fflags flags map_metadata"
         "mp3" => "f c ss t to map vn sn dn ar ac b q filter threads"
         _ => if format == "opus" && out.copies("a") { "f c map vn sn dn movflags" } else { "f c ss t to map vn sn dn ar ac b filter compression_level threads" }
     }
@@ -315,6 +368,13 @@ priv fn is_sound(name: str) -> bool { "mp3 wav flac m4a opus ogg oga ac3 dts aac
 
 /// Finds the job that fits and lets it make the new file under the name `place`.
 pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web } fails { Hand } {
+    if format == "segment" {
+        ask(s.wish, "copy")?
+        what = "copied WAV segments"
+        let (b, told) = wav_segments(mut c, place)?
+        batch = .Some(move b)
+        return told
+    }
     if format == "opus" && c.outputs[0].copies("a") {
         ask(s.wish, "copy")?
         what = "copied"
@@ -340,8 +400,8 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
         if c.outputs[0].copies("v") && c.outputs[0].copies("a") {
             let _ = c.outputs[0].take_for("c", "v")
             let _ = c.outputs[0].take_for("c", "a")
-            if c.outputs[0].take("movflags", "") is .Some(f) {
-                if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+            let carry = Carry.take(mut c.outputs[0])?
+            if carry.faststart {
                 pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
             }
             ask(w, "copy")?
@@ -350,6 +410,7 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
             // Without a word about them ffmpeg looks for an encoder of its own, and MP4 has none.
             let named = !bare || c.outputs[0].gives("c", "")
             if !bare && texts != "copy" {
+                carry.is_plain()?
                 if texts != "mov_text" { fail hand("the codec $texts for subtitles") }
                 ask(w, "subtitles")?
                 what = "copied with subtitles"
@@ -360,21 +421,24 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
                 return copy_movies(mut c, format, place, pulse, true)?
             }
             if c.inputs.len() != 1 || c.whole.has("ignore_unknown") {
+                carry.is_plain()?
                 what = "copied"
                 return copy_movies(mut c, format, place, pulse, false)?
             }
             if c.inputs.len() == 1 {
                 if c.inputs[0].has("f") {
+                    carry.is_plain()?
                     what = "joined"
                     return concat_job(mut c, format, place, pulse)?
                 }
                 let kind = container_of(c.inputs[0].name)?
+                if kind != .Movie { carry.is_plain()? }
                 what = "remuxed"
                 if kind == .Matroska { return matroska_job(mut c, format, place, pulse, false)? }
                 if kind == .Transport || kind == .Playlist { return transport_job(mut c, kind == .Playlist, format, place, pulse)? }
             }
             what = "copied"
-            return copy_movie(mut c, format, place, pulse, named)?
+            return copy_movie(mut c, format, place, pulse, named, carry)?
         }
     }
     if format == "adts" && c.outputs[0].copies("a") {
@@ -406,5 +470,5 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
     if Script.of_format(format) is .Some(_) { return titles_job(mut c, w, format, place, mut what, pulse)? }
     if format == "image2" { return picture_job(mut c, w, place, mut what, mut batch, mut pulse)? }
     if c.outputs[0].has("an") { fail hand("there is no job for this here") }
-    sound_job(mut c, w, format, place, mut what, pulse)?
+    sound_job(mut c, w, format, place, mut what, mut pulse)?
 }

@@ -64,11 +64,69 @@ test "yt-dlp faststart belongs to the output muxer, not the input or suffix" {
         } else { assert !job.outputs[0].has("movflags") }
         assert job.leftover() is .None
     }
-    for text in ["-movflags +faststart -i a out.opus", "-i a -movflags +frag_keyframe out.opus",
-                 "-i a -movflags +faststart -shortest out.opus"] {
+    for text in ["-movflags +faststart -i a out.opus", "-i a -movflags +faststart -shortest out.opus"] {
         let job = Command.read(line(text))?
         assert (try check_early(mut job, "opus")).is_err()
     }
+}
+
+test "output options of another container are ignored like ffmpeg" {
+    for spec in ["out.opus", "-f opus out.m4a", "out.wav", "out.flac", "out.mp3", "out.webm", "out.mkv", "out.png", "out.gif", "out.srt"] {
+        for flags in ["+frag_keyframe", "+empty_moov", "nonsense", "faststart", "+faststart"] {
+            let job = Command.read(line("-i a -movflags $flags $spec"))?
+            let kind = format_of(mut job.outputs[0])?
+            check_early(mut job, kind)?
+            assert !job.outputs[0].has("movflags") && job.leftover() is .None
+        }
+    }
+    for extra in ["-hls_time 5", "-hls_segment_type fmp4", "-start_number 2", "-update 1", "-loop 3"] {
+        let job = Command.read(line("-i a $extra out.opus"))?
+        let kind = format_of(mut job.outputs[0])?
+        check_early(mut job, kind)?
+        assert job.leftover() is .None
+    }
+    for spec in ["out.mp4", "out.mov", "out.m4a", "-f mp4 out.opus"] {
+        let job = Command.read(line("-i a -movflags +faststart $spec"))?
+        let kind = format_of(mut job.outputs[0])?
+        check_early(mut job, kind)?
+        assert job.outputs[0].take("movflags", "") == .Some("+faststart")
+        // A MOV flag that changes fragmented MP4 output stays for the job to refuse.
+        let odd = Command.read(line("-i a -movflags +frag_keyframe $spec"))?
+        let other = format_of(mut odd.outputs[0])?
+        check_early(mut odd, other)?
+        assert odd.outputs[0].has("movflags")
+    }
+    let gif = Command.read(line("-i a -loop 3 out.gif"))?
+    let kind = format_of(mut gif.outputs[0])?
+    check_early(mut gif, kind)?
+    assert gif.outputs[0].has("loop")
+    let picture = Command.read(line("-i a -update 1 out.png"))?
+    let paper = format_of(mut picture.outputs[0])?
+    check_early(mut picture, paper)?
+    assert picture.outputs[0].has("update")
+}
+
+test "options after the output follow ffmpeg and globals work anywhere" {
+    let job = Command.read(line("-y -loglevel repeat+info -i file:song.m4a out.opus -vn -acodec libopus -movflags +frag_keyframe"))?
+    let m = Manner.take(mut job)?
+    assert m.info && m.over == .Some(true)
+    let kind = format_of(mut job.outputs[0])?
+    check_early(mut job, kind)?
+    assert job.trailing.len() == 3
+    assert job.outputs[0].given.is_empty() && job.leftover() is .None
+    let quiet = Command.read(line("-i file:song.m4a quiet.wav -y -loglevel error"))?
+    let q = Manner.take(mut quiet)?
+    assert q.over == .Some(true) && !q.info
+    let wav = format_of(mut quiet.outputs[0])?
+    check_early(mut quiet, wav)?
+    assert quiet.whole.is_on("y") && quiet.whole.take("loglevel", "") == .Some("error")
+    assert quiet.trailing.is_empty() && quiet.leftover() is .None
+    let placed = Command.read(line("-i a first.m4a -movflags +faststart second.mp4"))?
+    assert placed.outputs[0].given.is_empty()
+    assert placed.outputs[1].take("movflags", "") == .Some("+faststart")
+    let trailing_mov = Command.read(line("-i a out.mp4 -movflags +faststart"))?
+    assert trailing_mov.trailing.len() == 1
+    assert (try check_early(mut trailing_mov, "mp4")).is_err()
 }
 
 test "a dangling audio group is not rebound to the output, but global options still count" {
@@ -221,6 +279,22 @@ test "MP3 quality is stream specific and independent of bitrate" {
     assert c.leftover() == .Some("-q:v")
 }
 
+test "the default MP3 encoder covers only the measured settings" {
+    for rate in [44100u64, 48000] {
+        assert mp3_native_by_default(rate, .None)
+        assert mp3_native_by_default(rate, .Some(0))
+        for q in 1..10u64 { assert !mp3_native_by_default(rate, .Some(q)) }
+    }
+    for rate in [8000u64, 22050, 32000] {
+        assert !mp3_native_by_default(rate, .None)
+        assert !mp3_native_by_default(rate, .Some(0))
+    }
+    assert (try ask(.Best, "mp3 write")).is_ok()
+    assert (try ask(.Best, "mp3 write, other settings")).is_err()
+    assert (try ask(.Ours, "mp3 write, other settings")).is_ok()
+    assert (try ask(.Standalone, "mp3 write, other settings")).is_ok()
+}
+
 test "recognize rounding by the release banner across vector boundaries" {
     assert mux_timing(b"9.1\x009.1.4\x009.1.6\x00") == .Truncate
     assert mux_timing(b"FFmpeg version 9.10\x00") == .Truncate
@@ -237,6 +311,9 @@ test "recognize rounding by the release banner across vector boundaries" {
 test "only older FFmpeg versions request a complete final AAC packet" {
     assert mux_timing(b"libavformat.so.60") == .Legacy
     assert mux_timing(b"av/bin/libavformat.61.dylib") == .Legacy
+    assert mux_timing(b"FFmpeg version 8.0.2-static") == .EightZero
+    assert mux_timing(b"%s version %s\x008.0\x00") == .EightZero
+    assert mux_timing(b"FFmpeg version 8.1\x00") == .Truncate
     assert mux_timing(b"FFmpeg version 6.1.1-static") == .Legacy
     assert mux_timing(b"libavformat.63.dylib") == .Truncate
     assert mux_timing(b"FFmpeg version 9.0.2") == .Truncate
@@ -251,6 +328,14 @@ test "only older FFmpeg versions request a complete final AAC packet" {
         tail.push_bytes(b"FFmpeg version 7.")
         assert mux_timing(tail) == .Legacy
     }
+}
+
+test "sound priming moves the start of a Matroska film only before FFmpeg 8.1" {
+    let sound = mkv.Track { kind: 2, delay: 21_333_333 }
+    for timing in [MuxTime.Legacy, .EightZero] { assert start_delay(sound, timing) == 21_333_333 }
+    for timing in [MuxTime.Truncate, .Nearest] { assert start_delay(sound, timing) == 0 }
+    let video = mkv.Track { kind: 1, delay: 5_000_000 }
+    assert start_delay(video, .Nearest) == 5_000_000
 }
 
 test "filters" {
@@ -339,7 +424,7 @@ test "every job that is asked for has a rule, and the wish of the user counts" {
         let usual = try ask(.Best, r.job)
         assert usual.is_ok() == (r.who == .Ours)
         let alone = try ask(.Standalone, r.job)
-        assert alone.is_ok() == (r.who == .Ours || r.job == "mp3 write" || r.job == "opus write" || r.job == "picture to webp")
+        assert alone.is_ok() == (r.who == .Ours || r.job == "mp3 write" || r.job == "mp3 write, other settings" || r.job == "opus write" || r.job == "picture to webp" || r.job.ends_with(": webp"))
     }
     let r = try ask(.Ours, "nosuch")
     assert r is .Err(_)
@@ -810,6 +895,30 @@ test "legacy Matroska moves video by one rounded AAC delay, not two" {
     }
 }
 
+test "a picture of a film becomes a WebP file, full range or narrow" {
+    provide { std.tasks.PoolTasks } {
+        for full in [false, true] {
+            let s = Sheet { w: 4, h: 4, grain: .Planar, space: "bt470bg", full }
+            let p = Press.new(s, Finish { paper: .Webp, w: 4, h: 4, q: 75 })?
+            let out = std.bytes.Bytes.new()
+            p.make(Vec.filled(s.bytes(), 128u8), mut out)?
+            let good = try {
+                let f = webp.File.parse(out.view_of())?
+                f.w == 4 && f.h == 4 && !f.animated && f.pieces.len() == 1
+            } catch { _ => false }
+            assert good
+        }
+        // A lossless WebP file is written from a picture of a film too.
+        let s = Sheet { w: 4, h: 4, grain: .Planar, space: "bt470bg" }
+        let p = Press.new(s, Finish { paper: .Webp, w: 4, h: 4, lossless: true })?
+        let px = Vec.filled(s.bytes(), 128u8)
+        let out = std.bytes.Bytes.new()
+        p.make(px, mut out)?
+        let good = try { let f = webp.File.parse(out.view_of())?; f.w == 4 && f.h == 4 } catch { _ => false }
+        assert good
+    }
+}
+
 test "legacy WebM preserves the Opus trim when rebasing a separate audio input" {
     let video = WebTrack { codec: "V_VP9", end: 41, blocks: [WebBlock { pos: 0, time: 0, size: 1, key: true }] }
     let audio = WebTrack { codec: "A_OPUS", delay: 6_500_000, padding: 5_000_000, end: 41,
@@ -818,4 +927,49 @@ test "legacy WebM preserves the Opus trim when rebasing a separate audio input" 
     assert video.blocks[0].time == 0 && video.end == 41
     assert audio.blocks[0].time == 7 && audio.blocks[1].time == 28 && audio.end == 48
     assert audio.delay == 6_500_000 && audio.padding == 5_000_000
+}
+
+test "ffmpeg informational queries are answered locally only without ffmpeg" {
+    assert is_query([std.bytes.Bytes.from_vec(std.bytes.of_str("-version"))])
+    assert is_query([std.bytes.Bytes.from_vec(std.bytes.of_str("-bsfs"))])
+    assert !is_query([std.bytes.Bytes.from_vec(std.bytes.of_str("-bsfsx"))])
+    assert !is_query([std.bytes.Bytes.from_vec(std.bytes.of_str("-version")), std.bytes.Bytes.from_vec(std.bytes.of_str("-bsfs"))])
+    assert !is_query([std.bytes.Bytes.from_vec(std.bytes.of_str("-i")), std.bytes.Bytes.from_vec(std.bytes.of_str("song.webm"))])
+    assert !is_query([std.bytes.Bytes.from_vec(std.bytes.of_str(""))])
+
+    let version = version_query()
+    assert version.starts_with("ffmpeg version 6.1-smear ")
+    assert version.contains("libavformat    60. 16.100 / 60. 16.100")
+    let filters = bsfs_query()
+    assert filters == "Bitstream filters:\naac_adtstoasc\n"
+    assert filters.contains("aac_adtstoasc")
+    assert !filters.contains("setts")
+    // What yt-dlp reads from `-bsfs`: a parseable version and feature flags.
+    let probe = "${version}${filters}"
+    assert probe.contains("version ")
+    assert probe.contains("libavformat")
+    assert probe.contains("aac_adtstoasc")
+
+    let plain = Setting {}
+    assert answers_locally(plain, false)
+    assert !answers_locally(plain, true)
+    let forced = Setting {}
+    forced.wish = .Theirs
+    assert !answers_locally(forced, false)
+    let named = Setting {}
+    named.named = "/no/ffmpeg"
+    assert !answers_locally(named, false)
+}
+
+test "only a single indexed picture map selects among several video tracks" {
+    assert picture_map([], true)? is .None
+    assert picture_map(["0:v"], true)? is .None
+    assert picture_map(["0:v:0"], true)? == .Some(0)
+    assert picture_map(["0:v:1"], true)? == .Some(1)
+    assert picture_map(["0:v:0"], false)? is .None
+    assert (try picture_map(["0:v:1"], false)).is_err()
+    assert (try picture_map(["0:v:0", "0:v:1"], true)).is_err()
+    for s in ["0:1", "0:a:0", "1:v:1", "0:v:", "0:v:1?", "0:v:1:0", "0:v:-1", "0:v:00"] {
+        assert (try picture_map([s.clone()], true)).is_err()
+    }
 }

@@ -153,6 +153,15 @@ pub fn stream_tags_for(tags: Vec<(str, str)>, codec: str) -> Vec<(str, str)> {
     out
 }
 
+/// What is told of a copy without the metadata of the input: -map_metadata -1.
+fn Page.strip(mut p: Page) {
+    p.tags = [x.clone() for x in p.tags if x.0 == "encoder"]
+    for l in mut p.lines {
+        l.language = ""
+        l.tags = []
+    }
+}
+
 /// What a job writes before it begins to work.
 pub struct Speech {
     pub inputs: Vec<Page>
@@ -195,7 +204,7 @@ pub fn Speech.text(s: Speech, m: Manner) -> str {
 pub fn Speech.say(s: Speech, m: Manner) needs { std.sys.Stdio } { if m.info { std.sys.Stdio.write_err_bytes(s.text(m)) ?? () } }
 
 /// The first lines of all. Programs look for the version in them; the numbers are those of the ffmpeg whose behaviour is followed here.
-priv fn banner() -> str {
+pub fn banner() -> str {
     "ffmpeg version 6.1-smear Copyright (c) 2026 the makers of smear\n  built with Blood 0.0.25\n  configuration: smear does this job itself, in the way of ffmpeg 6.1\n  libavutil      58. 29.100 / 58. 29.100\n  libavcodec     60. 31.102 / 60. 31.102\n  libavformat    60. 16.100 / 60. 16.100\n  libavdevice    60.  3.100 / 60.  3.100\n  libavfilter     9. 12.100 /  9. 12.100\n  libswscale      7.  5.100 /  7.  5.100\n  libswresample   4. 12.100 /  4. 12.100\n  libpostproc    57.  3.100 / 57.  3.100\n"
 }
 

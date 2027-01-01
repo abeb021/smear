@@ -124,7 +124,7 @@ def boundaries(binary):
         'two.webm', 'vorbis.webm', 'gap.webm', 'lace.webm', 'bad-frame.webm', 'mapping.webm',
         'short.webm', 'tail.webm', 'block.webm', 'delay.webm', 'bad.opus', 'cut.opus', 'chain.opus')]
     jobs += [['-i', 'audio.webm', '-c:a', 'copy', *extra] for extra in (
-        ['-t', '1'], ['-map', '0:v'], ['-af', 'volume=0.5'], ['-movflags', '+frag_keyframe'])]
+        ['-t', '1'], ['-map', '0:v'], ['-af', 'volume=0.5'])]
     jobs.append(['-ss', '0.1', '-i', 'audio.opus', '-acodec', 'copy'])
     out = Path('existing.opus')
     out.write_bytes(b'unchanged')

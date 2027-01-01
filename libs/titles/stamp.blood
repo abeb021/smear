@@ -11,6 +11,8 @@ pub struct Space { red: f64, blue: f64, full: bool }
 pub const BT601: Space = Space { red: 0.299, blue: 0.114, full: false }
 pub const BT709: Space = Space { red: 0.2126, blue: 0.0722, full: false }
 
+pub fn Space.with_range(s: Space, full: bool) -> Space { Space { full, ..s } }
+
 priv fn one(x: f64) -> u32 { low(high(x + 0.5, 0.0), 255.0).to_u32() }
 
 /// The samples Y, U and V of a colour 0xRRGGBB (ITU-R BT.601 or BT.709, 8 bit).

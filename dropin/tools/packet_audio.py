@@ -93,7 +93,8 @@ def check(tool, root):
         assert real.returncode == 0 and not real.stdout and b'ffmpeg does it' not in real.stderr, real.stderr
         assert done in real.stderr, real.stderr
         assert out.read_bytes() == result, (src, opts)
-        ff(*decoder, '-i', src, *opts, ref)
+        ref.unlink(missing_ok=True)
+        ff(*decoder, *before, '-i', src, *opts, ref)
         fields = 'stream=codec_name,channels,sample_rate,duration_ts,time_base:stream_disposition:format_tags'
         actual, expected = (probe(path, fields) for path in (out, ref))
         a, = actual['streams']
@@ -105,7 +106,7 @@ def check(tool, root):
             data['format'].get('tags', {}).pop('encoder', None)
         assert actual['format'].get('tags', {}) == expected['format'].get('tags', {}), (actual, expected)
         speech = '-ar' in opts
-        assert abs(frames - want) <= int(speech), (src, frames, want)
+        assert abs(frames - want) <= int(speech and not before and '-ss' not in opts), (src, frames, want)
         if speech:
             assert (a['sample_rate'], a['channels']) == ('16000', 1)
         # Compare at zero lag, including the first and last packets. A shifted
@@ -165,10 +166,54 @@ def check(tool, root):
             run(bad, *speech, native=False)
             if video:
                 run(src, '-map', '0:0', native=False)
-                run(src, '-ss', '0.1', native=False)
+                if ext == 'ts':
+                    run(src, '-ss', '0.1', native=False)
                 bad = root / ('multiple.' + ext)
                 ff('-i', src, '-map', '0', '-map', '0:a', '-c', 'copy', bad)
                 run(bad, *speech, native=False)
+
+    if version.startswith('9.'):
+        for name in ('aac-video.mkv', 'libopus-video.webm'):
+            src = root / name
+            assert run(src, '-t', '1', *speech, before=('-ss', '1')) == 16000
+            assert run(src, '-ss', '0.213', '-to', '1.213', *speech) == 16000
+            assert run(src, *speech, before=('-ss', '0.213', '-to', '1.213')) == 16000
+            assert run(src, '-ss', '0', '-t', '1', *speech) == 16000
+            run(src, '-ss', '10', native=False)
+            copied = root / ('copy-' + name)
+            ff('-ss', '0.31', '-i', src, '-c', 'copy', copied)
+            run(copied, '-ss', '0.2', '-t', '1', *speech)
+        # Noise makes even a short shift visible throughout the sweep.
+        chirp = root / 'libopus-chirp.mkv'
+        ff('-f', 'lavfi', '-i', 'testsrc2=s=160x96:r=30:d=8', '-f', 'lavfi', '-i',
+           'aevalsrc=0.4*sin(2*PI*(200+150*t)*t)+0.05*random(0):s=48000:d=8',
+           '-c:v', 'libx264', '-c:a', 'libopus', chirp)
+        copied = root / 'chirp.webm'
+        ff('-i', chirp, '-vn', '-c', 'copy', copied)
+        for at in ('0', '1', '1.234', '3.337'):
+            run(copied, *speech, before=('-ss', at), native=False)
+            run(copied, '-ss', at, *speech)
+        run(chirp, *speech, before=('-ss', '8'), native=False)
+        run(root / 'libopus-mono.webm', *speech, before=('-ss', '1'), native=False)
+        late = root / 'late.mkv'
+        ff('-f', 'lavfi', '-i', 'testsrc2=s=160x96:r=25:d=3', '-itsoffset', '0.45',
+           '-f', 'lavfi', '-i', 'sine=r=48000:d=2', '-c:v', 'libx264', '-c:a', 'aac', late)
+        assert run(late, '-ss', '0', '-t', '1', *speech) == 8800
+        run(late, '-t', '1', before=('-ss', '0'), native=False)
+
+    # Different tones of identical duration catch a decoder that silently
+    # returns the first track. Include video to offset the absolute index.
+    for codec in ('aac', 'libopus'):
+        src = root / f'{codec}-selected.mkv'
+        ff('-f', 'lavfi', '-i', 'testsrc2=s=96x64:r=5:d=2',
+           '-f', 'lavfi', '-i', 'sine=r=48000:d=2:f=330',
+           '-f', 'lavfi', '-i', 'sine=r=48000:d=2:f=900',
+           '-map', '0', '-map', '1', '-map', '2', '-c:v', 'libx264', '-c:a', codec, src)
+        run(src, '-map', '0:a:1', *speech)
+        run(src, '-map', '0:a:0')
+        run(src, *speech, native=False)
+        run(src, '-map', '0:a:2', native=False)
+        run(src, '-map', '0:a', native=False)
 
     # An audio PID can precede the video PID in the program map. Check
     # both the verbose stream numbers and the output of an explicit map.

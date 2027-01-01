@@ -37,6 +37,9 @@ SMEAR_SAY=1 smear -i "input.mp4" -vn -c:a copy "audio.m4a"
 # Save a thumbnail at five seconds
 SMEAR_SAY=1 smear -ss 5 -i "input.mp4" -frames:v 1 -q:v 2 "frame.jpg"
 
+# Take a PNG from the second video stream in a movie with two HEVC tracks
+SMEAR_SAY=1 smear -i "dual.mov" -map 0:v:1 -frames:v 1 "second.png"
+
 # Resize to 480p, keep the aspect ratio and copy MP4-compatible audio
 SMEAR_SAY=1 smear -i "input.mp4" -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy "small.mp4"
 ```

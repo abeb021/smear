@@ -212,7 +212,7 @@ pub fn read_script(path: str) -> Titles needs { std.sys.Fs } fails { Hand } {
 }
 
 /// Reads one track with subtitles out of a film. `wanted` is its place among those with subtitles, or among all streams.
-pub fn read_track(path: str, wanted: Option<u64>, by_number: bool, told: bool) -> Titles needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+pub fn read_track(path: str, wanted: Option<u64>, by_number: bool, told: bool) -> Titles needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Hand } {
     let (fd, input) = open_plain(path)?
     defer std.sys.Fs.close_quiet(move fd)
     try {
@@ -241,7 +241,7 @@ pub fn read_track(path: str, wanted: Option<u64>, by_number: bool, told: bool) -
         } else {
             let f = mkv.File.read(fd, .Storable)?
             if f.incomplete || f.damaged > 0 || f.another || f.chapters || !f.attachments.is_empty() { fail hand("the input is damaged or has more in it than streams") }
-            late = subs.units(got.start, subs.MS).to_i64() - start_of_matroska(f)?
+            late = subs.units(got.start, subs.MS).to_i64() - start_of_matroska(f, installed_timing())?
             if told { page = .Some(page_of_matroska(path, f, fd, input.size)?) }
         }
         Titles { all: words_of(got.script, late)?, page: move page, line: index, codec }
@@ -252,20 +252,28 @@ pub fn read_track(path: str, wanted: Option<u64>, by_number: bool, told: bool) -
     }
 }
 
+/// What CodecDelay takes from the start of a track, in nanoseconds.
+/// Since FFmpeg 8.1 matroskadec sets skip_samples from CodecDelay.
+/// demux adds it back to audio start_time, cancelling the packet offset.
+fn start_delay(t: mkv.Track, timing: MuxTime) -> u64 {
+    if t.kind == 2 && timing != .Legacy && timing != .EightZero { 0 } else { t.delay }
+}
+
 /// When the first packet of all streams with picture and sound begins, in thousandths of a second on the clock of the file.
-priv fn start_of_matroska(f: mkv.File) -> i64 fails { Hand } {
+priv fn start_of_matroska(f: mkv.File, timing: MuxTime) -> i64 fails { Hand } {
     let start = std.i64.MAX
     for t in f.tracks {
         if (t.kind != 1 && t.kind != 2) || t.packets.is_empty() { continue }
         if t.delay > 10_000_000_000 || t.packets[0].begin().abs() > 1 << 40 { fail hand("the input tells an impossible time") }
-        start = std.num.min(start, t.packets[0].begin() - ((t.delay + f.tick / 2) / std.num.max(f.tick, 1)).to_i64())
+        let delay = start_delay(t, timing)
+        start = std.num.min(start, t.packets[0].begin() - ((delay + f.tick / 2) / std.num.max(f.tick, 1)).to_i64())
     }
     if start == std.i64.MAX || f.tick != 1_000_000 { fail hand("the input counts time in an unusual way") }
     start + (f.begin ?? 0).to_i64()
 }
 
 /// One file with subtitles out of another one or out of a film.
-pub fn titles_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+pub fn titles_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
     if c.inputs.len() != 1 { fail hand("subtitles are made from one input only") }
     let .Some(to) = Script.of_format(format) else { fail hand("subtitles of the kind $format") }
     // Some codecs have two programs that write them: the usual one, and one with the plain name.

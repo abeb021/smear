@@ -41,6 +41,14 @@ priv fn Rotation.step(r: Rotation, s: Sheet) -> Step {
     }
 }
 
+/// Autorotation precedes user filters. Chain.turn also inverts the pixel aspect.
+fn Rotation.chain(r: Rotation, s: Sheet) -> Chain {
+    let c = Chain.new(s.w, s.h, s.pixel)
+    let step = r.step(s)
+    c.turn(step.swap, step.across, step.down)
+    c
+}
+
 fn Rotation.display(r: Rotation, s: Sheet) -> Sheet {
     let step = r.step(s)
     if step.swap { return Sheet { w: step.w, h: step.h, pixel: [s.pixel[1], s.pixel[0]], ..s.clone() } }

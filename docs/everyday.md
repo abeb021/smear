@@ -85,6 +85,37 @@ smear -i frame.png -vf pad=800:600:20:20:white bordered.png
 The crop and pad examples assume a 640×360 input. Plain grayscale and
 4:4:4 JPEG files can also be converted to PNG, with optional scaling.
 
+WebP stills can be saved from a film frame, a JPEG or a WebP image:
+
+```sh
+smear -ss 5 -i input.mp4 -frames:v 1 frame.webp
+smear -i photo.jpg photo.webp
+smear -i photo.webp copy.webp
+```
+
+A WebP input is encoded again unless stream copy is requested, which stays
+with FFmpeg. Set `SMEAR_USE=ours` to prefer native lossy encoding when FFmpeg
+is installed; lossless WebP runs natively by default. Unsupported combinations
+such as gray or 4:4:4 JPEGs, rotated JPEGs and animated WebP files stay with
+FFmpeg.
+
+## Trim a clip from an Android phone
+
+```sh
+smear -ss 3 -i phone.mp4 -t 8 -c copy clip.mp4
+smear -i phone.mp4 -map_metadata -1 -c copy shared.mp4
+smear -i phone.mp4 -movflags use_metadata_tags -c copy archive.mp4
+```
+
+Copies keep the rotation flag and the original frame times. As with FFmpeg,
+the output keeps the recording location and drops Android’s own tags.
+`-map_metadata -1` also removes the location, track names and languages.
+`-movflags use_metadata_tags` keeps every tag.
+
+Clips with tags from other systems go to FFmpeg, and so do cuts of clips
+with both B-frames and uneven frame times. To generate test clips, run
+`python3 dropin/tools/android_media.py FOLDER`.
+
 ## Convert audio
 
 ```sh

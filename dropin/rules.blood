@@ -23,7 +23,8 @@ fn rules() -> Vec<Rule> { [
     Rule { job: "flac write", who: .Ours, why: "lossless audio encoding" },
     Rule { job: "aac write", who: .Ours, why: "supported mono and stereo bitrate settings" },
     Rule { job: "aac write, other rates", who: .Theirs, why: "the requested bitrate or channel layout is outside the default AAC settings" },
-    Rule { job: "mp3 write", who: .Theirs, why: "the native MP3 encoder is opt-in when FFmpeg is available" },
+    Rule { job: "mp3 write", who: .Ours, why: "native MP3 encoding at 44.1 or 48 kHz with a constant bit rate or quality 0" },
+    Rule { job: "mp3 write, other settings", who: .Theirs, why: "this MP3 bit rate, quality or sample rate is outside the measured default settings" },
     Rule { job: "opus write", who: .Theirs, why: "the native Opus encoder is opt-in when FFmpeg is available" },
     // Changing sound.
     Rule { job: "sample rate", who: .Ours, why: "native sample rate conversion" },
@@ -60,27 +61,37 @@ fn rules() -> Vec<Rule> { [
     Rule { job: "h264: one picture", who: .Ours, why: "decode only the requested frames" },
     Rule { job: "h264: png", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "h264: jpeg", who: .Ours, why: "native frame extraction for this input and output format" },
+    Rule { job: "h264: webp", who: .Theirs, why: "the native lossy WebP encoder is opt-in for film frames" },
+    Rule { job: "h264: webp lossless", who: .Ours, why: "lossless WebP encoding" },
     Rule { job: "h264: gif", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "h264: raw", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "h264, other forms: one picture", who: .Ours, why: "decode only the requested frames" },
     Rule { job: "h264, other forms: png", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "h264, other forms: jpeg", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
+    Rule { job: "h264, other forms: webp", who: .Theirs, why: "the native lossy WebP encoder is opt-in for film frames" },
+    Rule { job: "h264, other forms: webp lossless", who: .Ours, why: "lossless WebP encoding" },
     Rule { job: "h264, other forms: gif", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "h264, other forms: raw", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "hevc: one picture", who: .Ours, why: "decode only the requested frames" },
     Rule { job: "hevc: png", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "hevc: jpeg", who: .Ours, why: "native frame extraction for this input and output format" },
+    Rule { job: "hevc: webp", who: .Theirs, why: "the native lossy WebP encoder is opt-in for film frames" },
+    Rule { job: "hevc: webp lossless", who: .Ours, why: "lossless WebP encoding" },
     Rule { job: "hevc: gif", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "hevc: raw", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "hevc: raw, other samples out of 10 bits", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "vp9: one picture", who: .Ours, why: "decode only the requested frames" },
     Rule { job: "vp9: png", who: .Ours, why: "native frame extraction for this input and output format" },
     Rule { job: "vp9: jpeg", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
+    Rule { job: "vp9: webp", who: .Theirs, why: "the native lossy WebP encoder is opt-in for film frames" },
+    Rule { job: "vp9: webp lossless", who: .Ours, why: "lossless WebP encoding" },
     Rule { job: "vp9: gif", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "vp9: raw", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "av1: one picture", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "av1: png", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "av1: jpeg", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
+    Rule { job: "av1: webp", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
+    Rule { job: "av1: webp lossless", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "av1: gif", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     Rule { job: "av1: raw", who: .Theirs, why: "use the system decoder and pixel conversion for this format" },
     // Pictures.
@@ -95,14 +106,14 @@ fn rules() -> Vec<Rule> { [
 pub fn ask(w: Wish, job: str) fails { Hand } {
     for r in rules() {
         if r.job != job { continue }
-        if w == .Standalone && (job == "mp3 write" || job == "opus write" || job == "picture to webp") { return }
+        if w == .Standalone && (job == "mp3 write" || job == "mp3 write, other settings" || job == "opus write" || job == "picture to webp" || job.ends_with(": webp")) { return }
         if r.who == .Theirs && w != .Ours { fail hand("$job is a job for ffmpeg: ${r.why}") }
         return
     }
     fail hand("there is no rule for '$job'")
 }
 
-/// A job that decodes a film: `png`, `jpeg`, `gif` or `raw`. A few single pictures are a job of their own, because there the start counts most. `other` says that raw samples become those of another
+/// A job that decodes a film: `png`, `jpeg`, `gif`, `webp` or `raw`. A few single pictures are a job of their own, because there the start counts most. `other` says that raw samples become those of another
 /// kind.
 pub struct Request { pub w: Wish, pub job: str, pub most: Option<u64> = .None, pub other: bool = false }
 
@@ -111,6 +122,7 @@ pub fn Request.ask(r: Request, codec: Coded, l: Option<Looks>) fails { Hand } {
     let deep = l is .Some(x) && x.samples.ends_with("10le")
     let odd = deep || (l is .Some(x) && (x.fields || x.samples.starts_with("yuv422") || x.samples.starts_with("yuvj422")))
     let kind = if codec == .H264 && odd { "h264, other forms" } else { codec.name() }
+    if r.job == "webp" || r.job == "webp lossless" { return ask(r.w, "$kind: ${r.job}")? }
     if r.most is .Some(n) { if n <= FEW { return ask(r.w, "$kind: one picture")? } }
     ask(r.w, if codec == .Hevc && r.job == "raw" && r.other && deep { "hevc: raw, other samples out of 10 bits" } else { "$kind: ${r.job}" })?
 }

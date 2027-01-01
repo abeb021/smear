@@ -22,6 +22,8 @@ pub struct Units {
     priv parts: Vec<mp4.Part> = []
     priv part: u64 = 0
     priv sample: u64 = 0
+    /// When seeking, the first sample must actually start a random access picture.
+    priv need_key: bool = false
 }
 
 /// How a picture of a movie is presented: not at all, or at a time that counts in units of the track's time scale.
@@ -60,7 +62,7 @@ pub fn Units.plain(d: [u8]) -> Units fails { Bad } {
     Units { at: zeros + 1, start: zeros + 1, end: d.len(), samples: mp4.Samples.new(0) }
 }
 
-/// The units of the first HEVC track of a movie.
+/// The units of the first HEVC track of a movie. Use [[Units.of_track]] for an explicit choice.
 pub fn Units.of(move movie: mp4.Movie, keys_only: bool) -> Units fails { Bad } {
     let found: Option<u64> = .None
     let other: str = ""
@@ -76,6 +78,13 @@ pub fn Units.of(move movie: mp4.Movie, keys_only: bool) -> Units fails { Bad } {
         if other.is_empty() { fail Bad { why: "the file has no video" } }
         fail Bad { why: "the video in this file is $other, not HEVC" }
     }
+    Units.of_track(move movie, t, keys_only)?
+}
+
+/// The units of one HEVC video track. `t` counts all tracks in the movie.
+pub fn Units.of_track(move movie: mp4.Movie, t: u64, keys_only: bool) -> Units fails { Bad } {
+    if t >= movie.tracks.len() { fail Bad { why: "there is no track $t" } }
+    if movie.tracks[t].handler != mp4.VIDEO || movie.tracks[t].codec != "hevc" { fail Bad { why: "track $t is not HEVC video" } }
     let plan = mp4.plan(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
     let mp4.Plan { parts, .. } = move plan
     Units { movie: .Some(move movie), samples: mp4.Samples.new(t), track: t, keys_only, parts: move parts }
@@ -133,6 +142,7 @@ pub fn Units.feed_plain(mut u: Units, d: [u8], mut p: Planner, most: u64) -> boo
 pub fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, most: u64) -> bool fails { Bad } {
     while p.jobs.len() < most {
         while u.at >= u.end {
+            if u.need_key { fail Bad { why: "no picture at the start of a part in track ${u.track}" } }
             if u.part >= u.parts.len() { return false }
             let part = u.parts[u.part]
             if u.sample >= part.last {
@@ -147,6 +157,9 @@ pub fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, m
             let .Some(s) = next else { return false }
             u.sample += 1
             if u.sample <= part.first || (u.keys_only && !s.key) { continue }
+            // A missing sync table marks every sample as a key. Starting
+            // on a dependent picture would silently skip to the next key.
+            u.need_key = part.first > 0 && u.sample == part.first + 1
             p.moment = Moment { hidden: part.hides(s), time: .Some(s.pts + part.shift) }
             if s.pos > d.len() || s.size > d.len() - s.pos { fail Bad { why: "the file ends inside a picture" } }
             if u.entry != s.entry {
@@ -165,6 +178,16 @@ pub fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, m
         let from = u.at + u.width
         if len > u.end - from { fail Bad { why: "a unit is longer than its picture's data" } }
         u.at = from + len
+        if u.need_key && len >= 2 {
+            let kind = unit_kind(d[from..from + len])
+            if kind < 32 {
+                // First slice of a BLA, IDR or CRA picture (H.265, Table 7-1).
+                if kind < 16 || kind > 21 || len < 3 || d[from + 2] & 0x80 == 0 {
+                    fail Bad { why: "a seek in track ${u.track} misses a key picture" }
+                }
+                u.need_key = false
+            }
+        }
         p.take(d[from..from + len], from)?
     }
     true

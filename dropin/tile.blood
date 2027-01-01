@@ -1,0 +1,77 @@
+/// A single contact sheet. The fps filter supplies at most cols * rows
+/// pictures, in display order, to one worker. Empty cells keep the fill.
+namespace dropin
+
+@derive(Copy)
+pub struct Tile {
+    cols: u64
+    rows: u64
+    gap: u64
+    margin: u64
+    white: bool
+    w: u64 = 0
+    h: u64 = 0
+}
+
+fn sheet_filters(s: str) -> (Filters, Option<Tile>) fails { Hand } {
+    if !s.contains(",tile=") { return (Filters.read(s)?, .None) }
+    let parts = s.split(",")
+    if parts.len() != 3 || !parts[0].starts_with("fps=") || !parts[1].starts_with("scale=") ||
+       !parts[2].starts_with("tile=") || s.contains("'") || s.contains("==") || s.contains(":=") {
+        fail hand("the sheet filters '$s'")
+    }
+    if parts[0].ends_with("/") { fail hand("the sheet rate") }
+    let nodes = read_nodes(s)?
+    let _ = nodes[1].values("w|width h|height flags")?
+    let f = Filters.read(split_at(s, ",tile=").0)?
+    let v = nodes[2].values("layout nb_frames margin padding color")?
+    if v[1] is .Some(_) { fail hand("a tile with a frame count") }
+    let (a, b) = split_at(v[0].clone() ?? "", "x")
+    let cols = whole_of(a, "the columns")?
+    let rows = whole_of(b, "the rows")?
+    let gap = whole_of(v[3].clone() ?? "0", "the padding")?
+    let margin = whole_of(v[2].clone() ?? "0", "the margin")?
+    let white = match (v[4].clone() ?? "black").lower() {
+        "black" => false, "white" => true, x => fail hand("a sheet in the colour $x")
+    }
+    if cols == 0 || rows == 0 || cols * rows > 4096 || gap > 1024 || margin > 1024 { fail hand("the tile layout '$s'") }
+    (move f, .Some(Tile { cols, rows, gap, margin, white }))
+}
+
+fn Tile.fit(mut t: Tile, s: Sheet, to: Finish) fails { Hand } {
+    if s.rare() || s.w % 2 != 0 || s.h % 2 != 0 { fail hand("a sheet needs 8-bit 4:2:0 film") }
+    if to.w % 2 != 0 || to.h % 2 != 0 { fail hand("a sheet needs even cell dimensions") }
+    if to.paper == .Jpeg && (t.gap % 2 != 0 || t.margin % 2 != 0) {
+        fail hand("a JPEG sheet needs even borders")
+    }
+    t.w = 2 * t.margin + t.cols * to.w + (t.cols - 1) * t.gap
+    t.h = 2 * t.margin + t.rows * to.h + (t.rows - 1) * t.gap
+    if t.w > 16383 || t.h > 16383 || t.w * t.h > edit.LOGO_PIXELS { fail hand("a sheet of ${t.w}x${t.h}") }
+}
+
+fn Tile.blank(t: Tile, s: Sheet, paper: Paper) -> Vec<u8> {
+    let n = t.w * t.h
+    if paper == .Png { return [if t.white { 255u8 } else { 0 } for _ in 0..3 * n] }
+    let y: u8 = if s.full { if t.white { 255 } else { 0 } } else if t.white { 235 } else { 16 }
+    [if i < n { y } else { 128 } for i in 0..n + n / 2]
+}
+
+fn Tile.put(t: Tile, i: u64, to: Finish, src: [u8], mut dst: Vec<u8>) {
+    let x = t.margin + (i % t.cols) * (to.w + t.gap)
+    let y = t.margin + (i / t.cols) * (to.h + t.gap)
+    let rgb = to.paper == .Png
+    let bytes: u64 = if rgb { 3 } else { 1 }
+    let (a, b) = (0u64, 0u64)
+    for plane in 0..3u64 {
+        let by: u64 = if plane == 0 { 1 } else { 2 }
+        let (width, stride) = (bytes * to.w / by, bytes * t.w / by)
+        for r in 0..to.h / by {
+            let from = a + r * width
+            let at = b + (y / by + r) * stride + bytes * x / by
+            let _ = std.slice.copy_bytes(mut dst[at..at + width], src[from..from + width])
+        }
+        if rgb { break }
+        a += width * (to.h / by)
+        b += stride * (t.h / by)
+    }
+}

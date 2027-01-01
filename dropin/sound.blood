@@ -174,7 +174,7 @@ priv fn look_at_flac(path: str, fd: std.os.Fd) -> Source needs { std.sys.Fs } fa
     Source { path: path.clone(), coding: .Flac, rate: i.rate, channels: i.channels, depth: i.depth, tags: move tags, kinds: move kinds }
 }
 
-priv fn sound_track(path: str, kinds: Vec<Kind>, mut out: Part) -> u64 fails { Hand } {
+fn sound_track(path: str, kinds: Vec<Kind>, mut out: Part) -> u64 fails { Hand } {
     if out.has("map") {
         let picks = choose(mut out, [kinds.clone()])?
         if picks.len() != 1 || kinds[picks[0].number] != .Audio { fail hand("the output needs one sound track") }
@@ -374,7 +374,10 @@ priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> 
                 if form == "f32" { 32 } else { depth }
             }
             .Opus => {
-                let told = answer_of("opus", opus.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                let args: Vec<str> = ["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()]
+                let track: Option<u64> = if s.packets is .Some(_) { .Some(s.track) } else { .None }
+                let first = if s.packets is .Some(p) { p.first } else { 0 }
+                let told = answer_of("opus", opus.run(args, std.tasks.Tasks.width(), track, first))?
                 if !told.contains("\"missing_samples\":0,\"bad_packets\":0,\"junk_bytes\":0}") { fail hand("${s.path} is damaged") }
                 if form == "f32" { 32 } else { depth }
             }
@@ -689,6 +692,14 @@ fn mp3_rate(bits: u64, channels: u64) -> bool {
         bits == 192000 || bits == 224000 || bits == 256000 || bits == 320000
 }
 
+/// Settings checked against libmp3lame before enabling the default route.
+/// Other supported native settings remain opt-in (32 kHz and VBR qualities 1 to 9).
+fn mp3_native_by_default(rate: u64, quality: Option<u64>) -> bool {
+    if rate != 44100 && rate != 48000 { return false }
+    if quality is .Some(q) { return q == 0 }
+    true
+}
+
 /// MP3 accepts a fixed rate or a variable quality setting from 0 to 9.
 /// A mixture, a fractional quality or an option for a different stream stays with ffmpeg.
 fn mp3_quality(mut out: Part, bits: Option<str>) -> Option<u64> fails { Hand } {
@@ -700,14 +711,15 @@ fn mp3_quality(mut out: Part, bits: Option<str>) -> Option<u64> fails { Hand } {
 }
 
 /// Reads the options of a command that makes sound out of sound, and does it.
-pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, mut p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
     if c.inputs.len() != 1 { fail hand("sound is made from one input only") }
     // Chapters go into MP3 and MP4, not into WAV, FLAC or raw samples.
     let path = c.inputs[0].name.clone()
     let kind = if format == "wav" && !c.piped { container_of(path)? } else { Container.Other }
-    let mapped_movie = kind == .Movie && c.outputs[0].has("map")
-    let s = if kind == .Matroska || kind == .Transport { packet_sound(c, kind, place, p.m.info)? }
-            else if mapped_movie { read_sound(path, false, mut c.outputs[0])? }
+    let mapped_file = (kind == .Movie || kind == .Matroska) && c.outputs[0].has("map")
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    let s = if kind == .Matroska || kind == .Transport { packet_sound(mut c, kind, place, p.m.info, part)? }
+            else if mapped_file { read_sound(path, false, mut c.outputs[0])? }
             else { look_at_sound(path, format == "mp3" || format == "ipod" || format == "mp4" || format == "opus")? }
     // Which streams.
     let wide = format == "wav" || format == "mp3" || format == "s16le" || format == "s24le" || format == "f32le"
@@ -716,7 +728,7 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     for k in s.kinds { if k == .Video { film = true } }
     if film && !wide && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the picture too") }
     if s.tags.cover && format == "mp3" && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the cover too") }
-    if !mapped_movie {
+    if !mapped_file {
         let shown = s.kinds.clone()
         if wide && !c.outputs[0].has("map") { shown = [k for k in s.kinds if k == .Audio] }
         let mapped = c.outputs[0].has("map")
@@ -725,7 +737,7 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         if mapped && s.kinds[picks[0].number] != .Audio { fail hand("the output would get the picture") }
     }
     // A FLAC job from a movie with -map: choose the mapped track before reading its fields.
-    let s = if format == "flac" && !mapped_movie && s.coding == .Aac && c.outputs[0].has("map") {
+    let s = if format == "flac" && !mapped_file && s.coding == .Aac && c.outputs[0].has("map") {
         let (m, _) = open_movie(s.path)?
         let k = sound_track_movie(s.path.clone(), m, s.kinds.clone(), mut c.outputs[0])?
         if k == s.track { s } else { movie_track_source(s.path.clone(), k)? }
@@ -770,7 +782,6 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if g.rate != s.rate && (g.rate < 8000 || g.rate > 192000 || s.rate < 8000) { fail hand("a sample rate of ${g.rate}") }
     if s.coding == .Aac && depth == 24 { fail hand("AAC to 24-bit PCM") }
     // The part and the changes.
-    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
     let ready: Option<Page> = .None
     if c.inputs[0].take("sseof", "") is .Some(value) {
         if s.coding != .Wav && s.coding != .Aac { fail hand("-sseof for ${s.coding.name()}") }
@@ -790,6 +801,30 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     let count = if change.late { g.rate } else { s.rate }
     change.from = samples_of(from, count)
     if part.long is .Some(us) { change.long = .Some(samples_of(us, count)) }
+    if s.packets is .Some(p) && (from != 0 || part.long is .Some(_) || part.seek is .Some(_)) {
+        if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("two sound seeks") }
+        if g.rate != s.rate && g.rate != 16000 { fail hand("resampling a packet cut to ${g.rate} Hz") }
+        if part.seek is .None && part.late && g.rate != s.rate { change.late = true }
+        let clock = if change.late { g.rate } else { s.rate }
+        change.from = samples_of(from - std.num.min(from, p.start), clock)
+        if part.long is .Some(us) {
+            let gap = p.start - std.num.min(from, p.start)
+            // With no explicit start, the input and output duration filters
+            // count late frames differently. A seek can also leave a partial
+            // Opus frame at the start of the output filter.
+            if gap >= us || (gap > 0 && part.skip is .None && (part.seek is .None || (part.late && gap > 1000))) {
+                fail hand("the audio begins after the seek")
+            }
+            if us % 1000 != 0 { fail hand("a fractional millisecond packet cut") }
+            let length = if part.seek is .Some(_) && part.late { us } else { us - gap }
+            change.long = .Some(samples_of(length, clock))
+        }
+        // A short input tail can leave the resampler with no output.
+        if !change.late && g.rate != s.rate &&
+           (change.from >= p.samples || std.num.min(p.samples - change.from, change.long ?? p.samples) < 96) {
+            fail hand("too few samples to resample a packet cut")
+        }
+    }
     if ready is .Some(page) {
         if change.long == .Some(0) || change.from >= samples_of(page.us ?? 0, count) { fail hand("-sseof leaves no samples") }
     }
@@ -845,9 +880,32 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     }
     if coding == .Flac { if c.outputs[0].take("compression_level", "") is .Some(v) { g.level = whole_of(v, "the level")? } }
     if g.level > 8 { fail hand("the level ${g.level} of FLAC") }
+    if format == "ipod" || format == "mp4" {
+        if c.outputs[0].take("movflags", "") is .Some(f) {
+            if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+            // The native writer already puts the moov box first.
+            p.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
+        }
+    }
+    // Only the muxer flag suppresses ISFT. Without -map_metadata -1,
+    // input tags may still belong in a LIST before data.
+    let clean = format == "wav" && c.outputs[0].has("fflags")
+    if clean {
+        // Older FFmpeg can emit one fewer PCM sample after AAC resampling.
+        // Leave the exact WAV size and sample count to that version.
+        if s.coding == .Aac && g.rate != s.rate && older_avformat() {
+            fail hand("bitexact resampled AAC with this FFmpeg")
+        }
+        if g.depth != 16 || g.rate > 48000 || c.outputs[0].take("fflags", "") != .Some("+bitexact") ||
+           c.outputs[0].take("map_metadata", "") != .Some("-1") ||
+           (c.outputs[0].has("flags") && c.outputs[0].take("flags", "a") != .Some("+bitexact")) {
+            fail hand("only bitexact PCM16 WAV without metadata is written here")
+        }
+    }
     if c.leftover() is .Some(x) { fail hand("$x is not used for sound here") }
     if s.tags.odd != "" && coding != .Wav { fail hand("the input has ${s.tags.odd}") }
     // What a WAV file cannot hold is lost with ffmpeg too, but these it can.
+    if clean { s.tags.odd = "" }
     if s.tags.odd.contains("text") || s.tags.odd.contains("LANGUAGE") || s.tags.odd.contains("ENCODED") || s.tags.odd.contains("TLAN") || s.tags.odd.contains("TENC") || s.tags.odd.contains("note") { fail hand("the input has ${s.tags.odd}") }
     what = "${s.coding.name()} to ${coding.name()}"
     judge(w, s, change, g)?
@@ -874,6 +932,7 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
         let from = page.lines[stream].clone()
         if coding == .Flac && bits is .None { g.bitrate = 0 } else if coding == .Flac { if bits is .Some(b) { g.bitrate = rate_of(b)? } }
         let output = sound_page(from, if s.packets is .Some(_) { s.tags.said } else { page.tags }, s, g, change.gain is .Some(_) || change.norm is .Some(_), format, c.outputs[0].name)
+        if clean { output.tags = [] }
         // The filter tells once that it has seen nothing yet, when it is set up.
         let early = if measured { "[Parsed_volumedetect_0 @ 0x0] n_samples: 0\n" } else { "" }
         let map: Vec<str> = [turned_line(0, stream, from.codec, split_at(output.lines[0].codec, " ").0)]
@@ -888,9 +947,20 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
             let _ = make_sound(s, change, g, place)?
             silences_of(place, q, 0, .None)?
         }
+        if opening != "" { std.sys.Stdio.write_err_bytes(opening) ?? () }
         return Told { format: "null", more: text, until: .Some(mp4.scale(frames, 1_000_000, g.rate) ?? 0), audio: frames * g.channels * depth / 8 }
     }
+    if clean { s.tags = Tags {} }
     let frames = make_sound(s, change, g, place)?
+    if clean {
+        // Decoders can supply their own WAV header when no conversion
+        // follows. Accept only the ordinary PCM fmt and data chunks.
+        let (head, _) = resample.new_header(resample.Format { kind: .S16, channels: g.channels, rate: g.rate, mask: resample.usual_mask(g.channels) }, frames, false)
+        let (fd, input) = open_plain(place)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let actual = piece(fd, 0, head.len())?
+        if head.len() != 44 || input.size != 44 + frames * g.channels * 2 || !std.bytes.eq(actual.view_of(), head) { fail hand("a nonstandard WAV header") }
+    }
     if opening != "" { std.sys.Stdio.write_err_bytes(opening) ?? () }
     if measured {
         let (text, n) = volume_of(place)?
@@ -930,7 +1000,7 @@ priv fn judge(w: Wish, s: Source, c: Change, g: Goal) fails { Hand } {
             if g.quality is .None {
                 if !mp3_rate(g.bitrate, g.channels) { fail hand("MP3 with ${g.bitrate} bits per second") }
             }
-            ask(w, "mp3 write")?
+            ask(w, if mp3_native_by_default(g.rate, g.quality) { "mp3 write" } else { "mp3 write, other settings" })?
         }
         .Opus => ask(w, "opus write")?
         .Aac => {
@@ -947,4 +1017,65 @@ priv fn judge(w: Wish, s: Source, c: Change, g: Goal) fails { Hand } {
     if s.rate != g.rate { ask(w, "sample rate")? }
     if c.gain is .Some(_) { ask(w, "volume")? }
     if c.norm is .Some(_) { ask(w, "loudnorm")? }
+}
+
+/// The WAV demuxer reads whole packets. The segment muxer starts a new
+/// file at the first packet on or beyond each absolute time, at most once
+/// per packet. Packet lengths measured with ffprobe -show_packets.
+/// FFmpeg 6 and 7 can read shorter packets and cut elsewhere.
+fn wav_segments(mut c: Command, place: str) -> (Batch, Told) needs { std.sys.Env, std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    let odd = hand("segment copy needs plain mono or stereo PCM16 WAV and numbered WAV files")
+    if older_avformat() { fail hand("the packets of WAV in this FFmpeg") }
+    if c.inputs.len() != 1 || !is_plain(c.inputs[0].name) || c.outputs[0].take("c", "") != .Some("copy") { fail odd }
+    let .Some(time) = c.outputs[0].take("segment_time", "") else { fail odd }
+    let us = micros_of(time)?
+    let (folder, pattern) = split_path(c.outputs[0].name)
+    if us == 0 || us > 1_000_000_000_000 || folder.contains("%") || ending_of(pattern) != "wav" || c.leftover() is .Some(_) { fail odd }
+    let path = c.inputs[0].name
+    let s = look_at_sound(path, false)?
+    if s.coding != .Wav || s.depth != 16 || s.channels > 2 || s.odd_places || !s.tags.list.is_empty() || s.tags.odd != "" { fail odd }
+    let packet: u64 = match s.rate {
+        8000 => 512,
+        11025 | 12000 | 16000 => 1024,
+        22050 | 24000 | 32000 => 2048,
+        44100 | 48000 => 4096,
+        _ => fail odd
+    }
+    let w = Middle.of(path)?.wav
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) catch { _ => fail odd }
+    if size != w.data_at + w.frames * w.f.frame() || size > 4_000_000_000 || (w.data_at != 44 && w.data_at != 78) { fail odd }
+    let h = piece(fd, 0, w.data_at)?
+    let d = h.view_of()
+    let (plain, _) = resample.new_header(w.f, w.frames, false)
+    if d.len() != w.data_at || std.bytes.load_u32_le(d, 4).to_u64() != size - 8 || !std.bytes.eq(d[8..36], plain[8..36]) || !std.bytes.eq(d[w.data_at - 8..], plain[36..]) { fail odd }
+    if w.data_at == 78 && !std.bytes.eq(d[36..56], b"LIST\x1a\x00\x00\x00INFOISFT\x0e\x00\x00\x00") { fail odd }
+
+    let b = Batch.new(place)?
+    b.only = true
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while at < w.frames {
+        let i = ends.len()
+        if i >= 10000 { fail odd }
+        let .Some(leaf) = numbered(pattern, i) else { fail odd }
+        check_apart(path, "$folder$leaf")?
+        // The segment muxer overwrites individual files even with -n.
+        b.add(leaf, "$folder$leaf")?
+        let target = (i + 1) * us * s.rate
+        let span = packet * 1_000_000
+        at = std.num.min(w.frames, std.num.max(at + packet, (target + span - 1) / span * packet))
+        ends.push(at)
+    }
+    at = 0
+    for i in 0..ends.len() {
+        let out = std.sys.Fs.open(b.list[i].1.temp, .ReadWriteCreateTrunc) catch { _ => fail hand("a segment cannot be written") }
+        defer std.sys.Fs.close_quiet(move out)
+        let (head, _) = resample.new_header(w.f, ends[i] - at, false)
+        std.sys.Fs.write_all(out, head) catch { _ => fail hand("a segment cannot be written") }
+        pour(path, w.data_at + at * w.f.frame(), (ends[i] - at) * w.f.frame(), out)?
+        at = ends[i]
+    }
+    (move b, Told { format: "segment", audio: size - w.data_at, until: .Some(w.frames * 1_000_000 / s.rate) })
 }
